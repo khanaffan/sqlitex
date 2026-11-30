@@ -225,5 +225,43 @@ TEST(WalAndSnapshotTest, WalHookCheckpointAndSnapshotIsolation) {
     remove_db_files(db_path);
 }
 
+TEST(BackupAndSnapshotExpectedTest, BackupTryInitTryFinishAndSnapshotTryOpen) {
+    Database src(":memory:");
+    src.execute("CREATE TABLE t(x INT); INSERT INTO t VALUES (123);");
+    Database dst(":memory:");
+
+    auto bk = Backup::try_init(dst, src, "main", "main");
+    ASSERT_TRUE(bk.has_value());
+    while (!bk->step(-1)) {
+    }
+    EXPECT_TRUE(bk->try_finish().has_value());
+    EXPECT_EQ(dst.query_value<int64_t>("SELECT x FROM t;"), 123);
+
+    // Failing try_init on bogus schema
+    auto bad_bk = Backup::try_init(dst, src, "no_such_db", "main");
+    EXPECT_FALSE(bad_bk.has_value());
+
+    // Snapshot::try_open on a WAL database
+    auto db_path = make_temp_db_path("snap_try_open");
+    remove_db_files(db_path);
+    {
+        Database wdb(db_path.string());
+        wdb.execute("PRAGMA journal_mode=WAL;");
+        wdb.execute("CREATE TABLE s(v INT); INSERT INTO s VALUES (5);");
+        wdb.begin_transaction();
+        (void)wdb.query_value<int64_t>("SELECT v FROM s;");
+        auto snap = Snapshot::try_get(wdb, "main");
+        ASSERT_TRUE(snap.has_value());
+        wdb.commit();
+
+        wdb.begin_transaction();
+        auto open_res = snap->try_open(wdb, "main");
+        EXPECT_TRUE(open_res.has_value());
+        EXPECT_EQ(wdb.query_value<int64_t>("SELECT v FROM s;"), 5);
+        wdb.commit();
+    }
+    remove_db_files(db_path);
+}
+
 } // namespace
 } // namespace sqlitex

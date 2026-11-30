@@ -20,6 +20,12 @@
 
 namespace sqlitex {
 
+class FunctionContext;
+
+namespace detail {
+struct VTabAccess;
+} // namespace detail
+
 // ============================================================================
 // Virtual table strong enum types and bitmasks
 // ============================================================================
@@ -108,6 +114,9 @@ class SQLITEX_EXPORT IndexInfo {
 
     [[nodiscard]] bool col_used(int column) const noexcept;
 
+    /// Raw 64-bit column-usage bitmask (bit 63 covers columns >= 63).
+    [[nodiscard]] uint64_t col_used_mask() const noexcept;
+
     // --- Output setters ---
 
     /// Tell SQLite that a constraint does not need to be checked again.
@@ -151,6 +160,12 @@ class SQLITEX_EXPORT IndexInfo {
     /// Query the RHS constant value of a constraint if known at planning time
     /// (sqlite3_vtab_rhs_value). Returns std::nullopt if unavailable.
     [[nodiscard]] std::optional<Value> rhs_value(int constraint_index) const;
+
+    /// Zero-copy view of the RHS constant value of a constraint if known at
+    /// planning time (sqlite3_vtab_rhs_value). Returns std::nullopt if
+    /// unavailable.
+    [[nodiscard]] std::optional<ValueRef> rhs_value_ref(
+        int constraint_index) const noexcept;
 
     // --- Raw access ---
     [[nodiscard]] sqlite3_index_info* handle() noexcept {
@@ -275,7 +290,12 @@ class SQLITEX_EXPORT Cursor {
     /// \param idx_str  Index string set in best_index() via set_idx_str().
     /// \param argv     RHS values of constraints assigned via set_argv_index().
     virtual int filter(int idx_num, const char* idx_str,
-                       std::span<const Value> argv) = 0;
+                       std::span<const Value> argv) {
+        (void)idx_num;
+        (void)idx_str;
+        (void)argv;
+        return SQLITE_OK;
+    }
 
     /// Advance to the next row.  Return SQLITE_OK on success.
     virtual int next() = 0;
@@ -283,8 +303,16 @@ class SQLITEX_EXPORT Cursor {
     /// Return true when there are no more rows.
     virtual bool eof() = 0;
 
+    /// Return the value of column `i` directly via FunctionContext (supports
+    /// FunctionContext::vtab_nochange(), zero-copy results, subtypes, etc.).
+    /// Default calls column(i) and passes the result to ctx.set_result().
+    virtual int column_raw(FunctionContext& ctx, int i);
+
     /// Return the value of column `i` for the current row.
-    virtual Value column(int i) = 0;
+    virtual Value column(int i) {
+        (void)i;
+        return Value{};
+    }
 
     /// Return the rowid of the current row.
     virtual int64_t rowid() = 0;
@@ -295,6 +323,37 @@ enum class VtabConfig : int {
     Innocuous = SQLITE_VTAB_INNOCUOUS,
     DirectOnly = SQLITE_VTAB_DIRECTONLY,
     UsesAllSchemas = SQLITE_VTAB_USES_ALL_SCHEMAS,
+};
+
+// ============================================================================
+// ModuleOptions — optional module capabilities (v1–v4)
+// ============================================================================
+
+struct ModuleOptions {
+    /// If true, xCreate is set to nullptr (eponymous-only / table-valued
+    /// function module).
+    bool eponymous_only = false;
+
+    /// If true, write/transaction callbacks (xUpdate, xBegin, xSync, xCommit,
+    /// xRollback, xRename, xSavepoint, xRelease, xRollbackTo) are omitted.
+    bool read_only = false;
+
+    /// Optional SQLite v3 xShadowName callback. Must be a stateless function
+    /// pointer returning non-zero if `name` is a shadow table suffix.
+    int (*shadow_name)(const char*) = nullptr;
+
+    /// If true (default), register SQLite v4 xIntegrity dispatching to
+    /// VirtualTable::integrity().
+    bool support_integrity = true;
+};
+
+/// Result returned from VirtualTable::find_function_cpp().
+struct VtabOverloadedFunction {
+    /// Non-zero priority/constraint value returned to SQLite from
+    /// xFindFunction (e.g., 1 for normal overload, or >=
+    /// SQLITE_INDEX_CONSTRAINT_FUNCTION for custom xBestIndex constraints).
+    int priority = 1;
+    std::function<void(FunctionContext&, std::span<const ValueRef>)> func;
 };
 
 // ============================================================================
@@ -327,6 +386,10 @@ class SQLITEX_EXPORT VirtualTable {
     /// (sqlite3_vtab_on_conflict).
     [[nodiscard]] static ConflictResolution vtab_on_conflict(
         sqlite3* db) noexcept;
+
+    /// Set the SQLite virtual table error message (sqlite3_vtab::zErrMsg, or
+    /// pzErr during create()/connect()).
+    void set_error_message(std::string_view msg);
 
     // --- Schema / lifecycle ---
 
@@ -367,6 +430,11 @@ class SQLITEX_EXPORT VirtualTable {
     virtual int open(std::unique_ptr<Cursor>& cursor) = 0;
 
     // --- Mutating operations (read-write vtables only) ---
+
+    /// Raw version of update() receiving ValueRef spans (supports
+    /// ValueRef::nochange() during UPDATE). Default converts args to Value
+    /// and delegates to update().
+    virtual int update_raw(std::span<const ValueRef> argv, int64_t* p_rowid);
 
     /// Insert, update, or delete a row.
     ///
@@ -412,7 +480,25 @@ class SQLITEX_EXPORT VirtualTable {
         return SQLITE_OK;
     }
 
-    /// Optional: override function dispatch for this table.
+    /// Optional: integrity check (SQLite v4 xIntegrity, invoked by
+    /// PRAGMA integrity_check / quick_check). Set `error_out` to report an
+    /// integrity message while returning SQLITE_OK, or return a non-zero
+    /// SQLite error code on fatal errors.
+    virtual int integrity(std::string_view /*schema*/,
+                          std::string_view /*table*/, int /*flags*/,
+                          std::optional<std::string>& /*error_out*/) {
+        return SQLITE_OK;
+    }
+
+    /// Optional C++ overload for xFindFunction. Return std::nullopt to fall
+    /// back to raw find_function(). The returned callable is owned by the
+    /// virtual table instance until disconnect/destroy.
+    virtual std::optional<VtabOverloadedFunction> find_function_cpp(
+        int /*n_arg*/, std::string_view /*name*/) {
+        return std::nullopt;
+    }
+
+    /// Optional: override function dispatch for this table (raw C API).
     /// \return 0 if not found, non-zero if function was set via *px_func.
     virtual int find_function(int /*n_arg*/, const char* /*name*/,
                               void (** /*px_func*/)(sqlite3_context*, int,
@@ -420,11 +506,18 @@ class SQLITEX_EXPORT VirtualTable {
                               void** /*pp_arg*/) {
         return 0;
     }
+
+    private:
+    friend struct detail::VTabAccess;
+    sqlite3_vtab* raw_vtab_ = nullptr;
+    std::string pending_error_msg_{};
 };
 
 // ============================================================================
 // ModuleRegistration — RAII handle for a registered module
 // ============================================================================
+
+class Database;
 
 /// Returned by Database::create_module(). Keeps the module registered
 /// until destroyed.
@@ -438,22 +531,18 @@ class [[nodiscard]] SQLITEX_EXPORT ModuleRegistration {
     ModuleRegistration(const ModuleRegistration&) = delete;
     ModuleRegistration& operator=(const ModuleRegistration&) = delete;
 
-    [[nodiscard]] explicit operator bool() const noexcept {
-        return db_ != nullptr;
-    }
+    [[nodiscard]] explicit operator bool() const noexcept;
 
     private:
     friend class Database;
     friend ModuleRegistration create_module_impl(
-        sqlite3* db, std::string_view name,
-        std::function<std::unique_ptr<VirtualTable>()> factory);
+        Database& db, std::string_view name,
+        std::function<std::unique_ptr<VirtualTable>()> factory,
+        ModuleOptions options);
 
-    ModuleRegistration(sqlite3* db, std::string name,
-                       std::shared_ptr<void> module_ctx);
+    explicit ModuleRegistration(std::shared_ptr<void> state) noexcept;
 
-    sqlite3* db_ = nullptr;
-    std::string name_{};
-    std::shared_ptr<void> module_ctx_{};
+    std::shared_ptr<void> state_{};
 };
 
 } // namespace sqlitex

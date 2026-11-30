@@ -122,6 +122,11 @@ set(SQLITEX_SOURCES
     src/blobio.cpp
     src/policy.cpp
     src/policy_internal.h
+    src/str.cpp
+    src/mutex.cpp
+    src/memory.cpp
+    src/pcache.cpp
+    src/vfs.cpp
     src/virtual_table.cpp
     src/fts5.cpp
     src/rtree.cpp
@@ -137,6 +142,11 @@ set(SQLITEX_HEADERS
     include/sqlitex/format.h
     include/sqlitex/error.h
     include/sqlitex/sqlite.h
+    include/sqlitex/str.h
+    include/sqlitex/mutex.h
+    include/sqlitex/memory.h
+    include/sqlitex/pcache.h
+    include/sqlitex/vfs.h
     include/sqlitex/database.h
     include/sqlitex/statement.h
     include/sqlitex/statement_cache.h

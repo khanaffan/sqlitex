@@ -5,6 +5,8 @@
 #include "sqlitex/detail/sqlite3_fwd.h"
 #include "sqlitex/error.h"
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -15,6 +17,8 @@
 #include <vector>
 
 namespace sqlitex {
+
+class Database;
 
 /// SQLite threading modes (matches SQLITE_THREADSAFE compile-time values and
 /// sqlite3_config() threading verbs).
@@ -94,6 +98,32 @@ SQLITEX_EXPORT int config_pcache_hdrsz();
 /// Pass an empty LogCallback{} to unregister.
 SQLITEX_EXPORT void config_log(LogCallback callback);
 
+/// Event type delivered to a `SqlLogCallback` (`SQLITE_CONFIG_SQLLOG`).
+enum class SqlLogEvent : int {
+    Open = 0,  ///< Database connection opened (`message` is main db filename)
+    Exec = 1,  ///< SQL statement executed (`message` is SQL text)
+    Close = 2, ///< Database connection closing (`message` is empty)
+};
+
+/// Callback type for `config_sqllog()` (`SQLITE_CONFIG_SQLLOG`).
+using SqlLogCallback = std::function<void(sqlite3* db, std::string_view message,
+                                          SqlLogEvent event)>;
+
+/// Register or clear the global SQLite SQL log callback
+/// (`SQLITE_CONFIG_SQLLOG`). Only succeeds if SQLite was compiled with
+/// `SQLITE_ENABLE_SQLLOG`. Pass an empty callback to unregister.
+SQLITEX_EXPORT void config_sqllog(SqlLogCallback callback);
+
+/// Configure the maximum Windows heap size (`SQLITE_CONFIG_WIN32_HEAPSIZE`).
+/// Only succeeds if SQLite was compiled with `SQLITE_WIN32_MALLOC` on Windows.
+SQLITEX_EXPORT void config_win32_heapsize(uint32_t max_bytes);
+
+/// Initialize or shut down the SQLite OS interface layer (`sqlite3_os_init` /
+/// `sqlite3_os_end`). Normally invoked automatically by `initialize()` /
+/// `shutdown()`, but exposed for custom startup sequences.
+SQLITEX_EXPORT void os_init();
+SQLITEX_EXPORT void os_end();
+
 // ============================================================================
 // Global Memory & Runtime Status
 // ============================================================================
@@ -149,6 +179,188 @@ SQLITEX_EXPORT bool complete(std::string_view sql);
 /// when whitespace or comments only, or a non-zero diagnostic code describing
 /// what is needed.
 SQLITEX_EXPORT int64_t incomplete(std::string_view sql);
+
+/// Termination hint decoded from the `yy` byte of `sqlite3_incomplete()`.
+enum class IncompleteHint : uint8_t {
+    None = 0,
+    Semicolon = 1,
+    EndSemicolon = 2,
+    SemicolonEndSemicolon = 3,
+};
+
+/// Decoded result of `sqlite3_incomplete()` (`0xwwwwwwww00xxyyzz`).
+struct IncompleteStatus {
+    int64_t raw = 0;
+
+    /// Primary status byte (`zz`): `Ok` (0), `Error` (1), `Empty` (16), or
+    /// `Misuse` (21).
+    [[nodiscard]] ErrorCode code() const noexcept {
+        return map_error_code(static_cast<int>(raw & 0xFF));
+    }
+
+    /// True if the SQL text forms a complete statement (`zz == SQLITE_OK`).
+    [[nodiscard]] bool is_complete() const noexcept {
+        return (raw & 0xFF) == 0;
+    }
+
+    /// True if the SQL text contains only whitespace/comments (`zz ==
+    /// SQLITE_EMPTY`).
+    [[nodiscard]] bool is_empty() const noexcept {
+        return (raw & 0xFF) == SQLITE_EMPTY;
+    }
+
+    /// Expected terminating sequence hint (`yy` byte).
+    [[nodiscard]] IncompleteHint hint() const noexcept {
+        return static_cast<IncompleteHint>((raw >> 8) & 0xFF);
+    }
+
+    /// Unmatched quoting/comment delimiter character (`xx` byte), or `'\0'` if
+    /// none.
+    [[nodiscard]] char unmatched_delimiter() const noexcept {
+        return static_cast<char>((raw >> 16) & 0xFF);
+    }
+
+    /// Signed count of unmatched opening parentheses (`wwwwwwww` upper 32
+    /// bits).
+    [[nodiscard]] int32_t unmatched_parens() const noexcept {
+        return static_cast<int32_t>(static_cast<uint64_t>(raw) >> 32);
+    }
+
+    /// True if more input is required (neither complete nor empty).
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return !is_complete() && !is_empty();
+    }
+};
+
+/// Decoded version of `incomplete()` exposing status code, expected terminator,
+/// unmatched delimiter, and parenthesis depth.
+[[nodiscard]] SQLITEX_EXPORT IncompleteStatus
+incomplete_status(std::string_view sql);
+
+// ============================================================================
+// String Matching, PRNG, Sleep & Platform Helpers
+// ============================================================================
+
+/// Case-insensitive ASCII string comparison (`sqlite3_stricmp`).
+[[nodiscard]] SQLITEX_EXPORT int stricmp(std::string_view a,
+                                         std::string_view b) noexcept;
+
+/// Bounded case-insensitive ASCII string comparison (`sqlite3_strnicmp`).
+[[nodiscard]] SQLITEX_EXPORT int strnicmp(std::string_view a,
+                                          std::string_view b,
+                                          int max_bytes) noexcept;
+
+/// Return true if `str` matches SQLite GLOB pattern `glob` (`sqlite3_strglob ==
+/// 0`).
+[[nodiscard]] SQLITEX_EXPORT bool strglob(std::string_view glob,
+                                          std::string_view str) noexcept;
+
+/// Return true if `str` matches SQLite LIKE pattern `pattern` with optional
+/// escape character (`sqlite3_strlike == 0`).
+[[nodiscard]] SQLITEX_EXPORT bool strlike(std::string_view pattern,
+                                          std::string_view str,
+                                          char escape = 0) noexcept;
+
+/// Fill `out` with pseudo-random bytes from SQLite's built-in PRNG
+/// (`sqlite3_randomness`).
+SQLITEX_EXPORT void randomness(std::span<std::byte> out) noexcept;
+
+/// Generate `count` pseudo-random bytes using SQLite's built-in PRNG.
+[[nodiscard]] SQLITEX_EXPORT std::vector<std::byte> random_bytes(
+    std::size_t count);
+
+/// Sleep for at least `duration` using the default VFS (`sqlite3_sleep`).
+/// Returns the actual number of milliseconds requested/slept as reported by
+/// SQLite.
+SQLITEX_EXPORT int sleep(std::chrono::milliseconds duration) noexcept;
+
+/// Directory slot for `win32_set_directory()`
+/// (`SQLITE_WIN32_*_DIRECTORY_TYPE`).
+enum class Win32DirectoryType : unsigned long {
+    Data = SQLITE_WIN32_DATA_DIRECTORY_TYPE,
+    Temp = SQLITE_WIN32_TEMP_DIRECTORY_TYPE,
+};
+
+/// Configure the Windows data or temp directory
+/// (`sqlite3_win32_set_directory8`). Throws `Error` on non-Windows platforms or
+/// if SQLite reports an error.
+SQLITEX_EXPORT void win32_set_directory(Win32DirectoryType type,
+                                        std::string_view path);
+
+// ============================================================================
+// Test Control (`sqlite3_test_control`)
+// ============================================================================
+
+/// `sqlite3_test_control` operation codes (`SQLITE_TESTCTRL_*`).
+enum class TestControlOp : int {
+    PrngSave = SQLITE_TESTCTRL_PRNG_SAVE,
+    PrngRestore = SQLITE_TESTCTRL_PRNG_RESTORE,
+    FkNoAction = SQLITE_TESTCTRL_FK_NO_ACTION,
+    BitvecTest = SQLITE_TESTCTRL_BITVEC_TEST,
+    FaultInstall = SQLITE_TESTCTRL_FAULT_INSTALL,
+    BenignMallocHooks = SQLITE_TESTCTRL_BENIGN_MALLOC_HOOKS,
+    PendingByte = SQLITE_TESTCTRL_PENDING_BYTE,
+    Assert = SQLITE_TESTCTRL_ASSERT,
+    Always = SQLITE_TESTCTRL_ALWAYS,
+    JsonSelfcheck = SQLITE_TESTCTRL_JSON_SELFCHECK,
+    Optimizations = SQLITE_TESTCTRL_OPTIMIZATIONS,
+    GetOpt = SQLITE_TESTCTRL_GETOPT,
+    InternalFunctions = SQLITE_TESTCTRL_INTERNAL_FUNCTIONS,
+    LocaltimeFault = SQLITE_TESTCTRL_LOCALTIME_FAULT,
+    OnceResetThreshold = SQLITE_TESTCTRL_ONCE_RESET_THRESHOLD,
+    NeverCorrupt = SQLITE_TESTCTRL_NEVER_CORRUPT,
+    VdbeCoverage = SQLITE_TESTCTRL_VDBE_COVERAGE,
+    Byteorder = SQLITE_TESTCTRL_BYTEORDER,
+    IsInit = SQLITE_TESTCTRL_ISINIT,
+    SorterMmap = SQLITE_TESTCTRL_SORTER_MMAP,
+    Imposter = SQLITE_TESTCTRL_IMPOSTER,
+    ParserCoverage = SQLITE_TESTCTRL_PARSER_COVERAGE,
+    ResultIntReal = SQLITE_TESTCTRL_RESULT_INTREAL,
+    PrngSeed = SQLITE_TESTCTRL_PRNG_SEED,
+    ExtraSchemaChecks = SQLITE_TESTCTRL_EXTRA_SCHEMA_CHECKS,
+    SeekCount = SQLITE_TESTCTRL_SEEK_COUNT,
+    TraceFlags = SQLITE_TESTCTRL_TRACEFLAGS,
+    Tune = SQLITE_TESTCTRL_TUNE,
+    LogEst = SQLITE_TESTCTRL_LOGEST,
+    Atof = SQLITE_TESTCTRL_ATOF,
+};
+
+/// Query SQLite's compiled byte-order signature (`SQLITE_TESTCTRL_BYTEORDER`).
+[[nodiscard]] SQLITEX_EXPORT int test_control_byteorder() noexcept;
+
+/// Return true if SQLite is currently initialized (`SQLITE_TESTCTRL_ISINIT ==
+/// SQLITE_OK`).
+[[nodiscard]] SQLITEX_EXPORT bool test_control_isinit() noexcept;
+
+/// Enable/disable SQLite's never-corrupt flag
+/// (`SQLITE_TESTCTRL_NEVER_CORRUPT`).
+SQLITEX_EXPORT void test_control_never_corrupt(bool enable);
+
+/// Query or modify SQLite's pending-byte lock offset
+/// (`SQLITE_TESTCTRL_PENDING_BYTE`). Pass `0` to query without modifying;
+/// returns the previous pending byte offset.
+SQLITEX_EXPORT unsigned int test_control_pending_byte(
+    unsigned int new_offset = 0) noexcept;
+
+/// Disable specific query optimizer flags on `db`
+/// (`SQLITE_TESTCTRL_OPTIMIZATIONS`). Pass `0` to re-enable all optimizations.
+SQLITEX_EXPORT void test_control_optimizations(Database& db, uint32_t mask);
+
+/// Query the current optimization-disable mask on `db`
+/// (`SQLITE_TESTCTRL_GETOPT`).
+[[nodiscard]] SQLITEX_EXPORT uint32_t
+test_control_get_optimizations(Database& db);
+
+/// Save/restore/seed SQLite's internal PRNG (`SQLITE_TESTCTRL_PRNG_*`).
+SQLITEX_EXPORT void test_control_prng_save() noexcept;
+SQLITEX_EXPORT void test_control_prng_restore() noexcept;
+SQLITEX_EXPORT void test_control_prng_seed(int seed,
+                                           Database* db = nullptr) noexcept;
+
+/// Configure imposter-table mode on `db` (`SQLITE_TESTCTRL_IMPOSTER`).
+/// `mode`: 0 = off, 1 = on (writable), 2 = on (read-only).
+SQLITEX_EXPORT void test_control_imposter(Database& db, std::string_view schema,
+                                          int mode, int root_page);
 
 /// Total number of SQL keywords understood by SQLite.
 SQLITEX_EXPORT int keyword_count() noexcept;
@@ -232,8 +444,9 @@ SQLITEX_EXPORT std::string_view filename_journal(
 SQLITEX_EXPORT std::string_view filename_wal(
     sqlite3_filename filename) noexcept;
 
-/// Return the sqlite3_file* associated with a database filename (from
-/// Database::db_filename() or inside a VFS).
+/// Return the sqlite3_file* associated with a database filename passed into
+/// a VFS's `xOpen` method (not a raw path string). Returns `nullptr` for
+/// non-database files or unrecognized filenames.
 SQLITEX_EXPORT sqlite3_file* database_file_object(
     sqlite3_filename filename) noexcept;
 

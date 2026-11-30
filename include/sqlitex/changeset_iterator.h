@@ -110,6 +110,7 @@ class SQLITEX_EXPORT ChangesetIterator
     [[nodiscard]] std::optional<std::string> old_text(int i) const;
     [[nodiscard]] std::optional<std::vector<std::byte>> old_blob(int i) const;
     [[nodiscard]] std::optional<Value> old_value(int i) const;
+    [[nodiscard]] std::optional<ValueRef> old_value_ref(int i) const;
     [[nodiscard]] bool old_is_null(int i) const;
 
     /// New value for column i (available for INSERT and UPDATE).
@@ -118,6 +119,7 @@ class SQLITEX_EXPORT ChangesetIterator
     [[nodiscard]] std::optional<std::string> new_text(int i) const;
     [[nodiscard]] std::optional<std::vector<std::byte>> new_blob(int i) const;
     [[nodiscard]] std::optional<Value> new_value(int i) const;
+    [[nodiscard]] std::optional<ValueRef> new_value_ref(int i) const;
     [[nodiscard]] bool new_is_null(int i) const;
 
     /// Conflicting value (only during conflict handler callbacks).
@@ -127,6 +129,8 @@ class SQLITEX_EXPORT ChangesetIterator
     [[nodiscard]] std::optional<std::vector<std::byte>> conflict_blob(
         int i) const;
     [[nodiscard]] Value conflict_value(int i) const;
+    [[nodiscard]] ValueRef conflict_value_ref(int i) const;
+    [[nodiscard]] bool conflict_is_null(int i) const;
 
     /// Foreign key conflict count.
     [[nodiscard]] int fk_conflict_count() const;
@@ -156,6 +160,11 @@ class SQLITEX_EXPORT ChangesetIterator
     /// callback.
     [[nodiscard]] static ChangesetIterator from_stream(
         StreamInputFunc input, ChangesetStartFlags flags = {});
+
+    /// Create an iterator that reads changeset data from an std::istream.
+    /// The caller must ensure `is` outlives the returned iterator.
+    [[nodiscard]] static ChangesetIterator from_stream(
+        std::istream& is, ChangesetStartFlags flags = {});
 
     private:
     friend class Changeset;

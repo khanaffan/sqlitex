@@ -61,6 +61,10 @@ void Rebaser::rebase_stream(StreamInputFunc input, StreamOutputFunc output) {
     throw_on_error(rc, "sqlite3rebaser_rebase_strm failed");
 }
 
+void Rebaser::rebase_stream(std::istream& is, std::ostream& os) {
+    rebase_stream(make_stream_input(is), make_stream_output(os));
+}
+
 } // namespace sqlitex
 
 #endif // SQLITEX_HAS_SESSION

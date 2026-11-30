@@ -3,11 +3,13 @@
 #include "sqlitex/database.h"
 #include "sqlitex/error.h"
 
+#include "db_internal.h"
 #include "policy_internal.h"
 
 #include <sqlite3.h>
 
 #include <cstring>
+#include <exception>
 #include <string>
 #include <utility>
 
@@ -15,63 +17,124 @@
 
 namespace sqlitex {
 
-// ============================================================================
-// C callback shims
-// ============================================================================
+struct Session::Impl {
+    sqlite3_session* session = nullptr;
+    sqlite3* db_handle = nullptr;
+    SessionTableFilter filter_cb{};
+    std::exception_ptr filter_exc{};
+    std::shared_ptr<detail::DbLifetime> lifetime{};
+    detail::DbLifetime::Token dep_token = 0;
 
-namespace {
+    static int table_filter_shim(void* ctx, const char* tbl_name) noexcept {
+        auto* impl = static_cast<Impl*>(ctx);
+        if (!impl || !impl->filter_cb || impl->filter_exc) {
+            return 0;
+        }
+        try {
+            return impl->filter_cb(std::string_view(tbl_name ? tbl_name : ""))
+                       ? 1
+                       : 0;
+        } catch (...) {
+            impl->filter_exc = std::current_exception();
+            return 0;
+        }
+    }
 
-int table_filter_shim(void* ctx, const char* tbl_name) {
-    auto& fn = *static_cast<SessionTableFilter*>(ctx);
-    return fn(std::string_view(tbl_name ? tbl_name : "")) ? 1 : 0;
-}
+    void delete_session() noexcept {
+        if (session != nullptr) {
+            sqlite3session_delete(session);
+            session = nullptr;
+        }
+        db_handle = nullptr;
+    }
 
-} // anonymous namespace
+    ~Impl() {
+        if (lifetime && dep_token != 0) {
+            lifetime->unregister(dep_token);
+            dep_token = 0;
+        }
+        delete_session();
+    }
+};
 
 // ============================================================================
 // Construction / Destruction
 // ============================================================================
 
-Session::Session(Database& db, std::string_view db_name) : db_(&db) {
+Session::Session(Database& db, std::string_view db_name) {
+    if (!db) {
+        throw MisuseError(ErrorCode::Misuse,
+                          "Session: cannot attach to closed database");
+    }
     std::string name(db_name);
     sqlite3_session* s = nullptr;
 
     int rc = sqlite3session_create(db.handle(), name.c_str(), &s);
     throw_on_error(rc, db.handle());
 
-    session_ = s;
+    auto impl = std::make_shared<Impl>();
+    impl->session = s;
+    impl->db_handle = db.handle();
+    impl->lifetime = detail::DatabaseAccess::lifetime(db);
+    if (impl->lifetime) {
+        std::weak_ptr<Impl> weak = impl;
+        impl->dep_token = impl->lifetime->register_dependent([weak]() {
+            if (auto locked = weak.lock()) {
+                locked->delete_session();
+            }
+        });
+    }
+    impl_ = std::move(impl);
 }
 
 Session::~Session() {
-    if (session_ != nullptr) {
-        sqlite3session_delete(session_);
+    if (impl_) {
+        if (impl_->lifetime && impl_->dep_token != 0) {
+            impl_->lifetime->unregister(impl_->dep_token);
+            impl_->dep_token = 0;
+        }
+        impl_->delete_session();
+        impl_.reset();
     }
 }
 
-Session::Session(Session&& other) noexcept
-    : session_(std::exchange(other.session_, nullptr)),
-      db_(std::exchange(other.db_, nullptr)),
-      filter_cb_(std::move(other.filter_cb_)) {
-    if (filter_cb_ && session_) {
-        sqlite3session_table_filter(session_, table_filter_shim,
-                                    static_cast<void*>(filter_cb_.get()));
-    }
+Session::Session(Session&& other) noexcept : impl_(std::move(other.impl_)) {
 }
 
 Session& Session::operator=(Session&& other) noexcept {
     if (this != &other) {
-        if (session_ != nullptr) {
-            sqlite3session_delete(session_);
+        if (impl_) {
+            if (impl_->lifetime && impl_->dep_token != 0) {
+                impl_->lifetime->unregister(impl_->dep_token);
+                impl_->dep_token = 0;
+            }
+            impl_->delete_session();
         }
-        session_ = std::exchange(other.session_, nullptr);
-        db_ = std::exchange(other.db_, nullptr);
-        filter_cb_ = std::move(other.filter_cb_);
-        if (filter_cb_ && session_) {
-            sqlite3session_table_filter(session_, table_filter_shim,
-                                        static_cast<void*>(filter_cb_.get()));
-        }
+        impl_ = std::move(other.impl_);
     }
     return *this;
+}
+
+Session::operator bool() const noexcept {
+    return impl_ != nullptr && impl_->session != nullptr;
+}
+
+sqlite3_session* Session::handle() noexcept {
+    return impl_ ? impl_->session : nullptr;
+}
+
+void Session::ensure_active() const {
+    if (!impl_ || impl_->session == nullptr || impl_->db_handle == nullptr) {
+        throw MisuseError(ErrorCode::Misuse,
+                          "Session: operation on closed or detached session");
+    }
+}
+
+void Session::check_ready_for_extract() const {
+    ensure_active();
+    if (impl_->filter_exc) {
+        std::rethrow_exception(impl_->filter_exc);
+    }
 }
 
 // ============================================================================
@@ -79,18 +142,30 @@ Session& Session::operator=(Session&& other) noexcept {
 // ============================================================================
 
 bool Session::enable(bool enabled) {
+    ensure_active();
     // Query the current state without modifying it (negative argument), then
     // apply the requested state. sqlite3session_enable() returns the state
     // *after* the call, so a positive argument cannot report the prior state.
-    int const prev = sqlite3session_enable(session_, -1);
-    sqlite3session_enable(session_, enabled ? 1 : 0);
+    int const prev = sqlite3session_enable(impl_->session, -1);
+    sqlite3session_enable(impl_->session, enabled ? 1 : 0);
     return prev != 0;
 }
 
+bool Session::is_enabled() const noexcept {
+    return impl_ != nullptr && impl_->session != nullptr &&
+           sqlite3session_enable(impl_->session, -1) != 0;
+}
+
 bool Session::set_indirect(bool indirect) {
-    int const prev = sqlite3session_indirect(session_, -1);
-    sqlite3session_indirect(session_, indirect ? 1 : 0);
+    ensure_active();
+    int const prev = sqlite3session_indirect(impl_->session, -1);
+    sqlite3session_indirect(impl_->session, indirect ? 1 : 0);
     return prev != 0;
+}
+
+bool Session::is_indirect() const noexcept {
+    return impl_ != nullptr && impl_->session != nullptr &&
+           sqlite3session_indirect(impl_->session, -1) != 0;
 }
 
 // ============================================================================
@@ -98,25 +173,33 @@ bool Session::set_indirect(bool indirect) {
 // ============================================================================
 
 void Session::attach(std::string_view table_name) {
+    ensure_active();
     std::string tbl(table_name);
     const char* tbl_ptr = tbl.empty() ? nullptr : tbl.c_str();
-    detail::AuthSink sink(db_->handle(), true);
-    int const rc = sqlite3session_attach(session_, tbl_ptr);
+    detail::AuthSink sink(impl_->db_handle, true);
+    int const rc = sqlite3session_attach(impl_->session, tbl_ptr);
     sink.check(rc);
-    throw_on_error(rc, db_->handle());
+    throw_on_error(rc, impl_->db_handle);
 }
 
 void Session::attach_all() {
-    detail::AuthSink sink(db_->handle(), true);
-    int const rc = sqlite3session_attach(session_, nullptr);
+    ensure_active();
+    detail::AuthSink sink(impl_->db_handle, true);
+    int const rc = sqlite3session_attach(impl_->session, nullptr);
     sink.check(rc);
-    throw_on_error(rc, db_->handle());
+    throw_on_error(rc, impl_->db_handle);
 }
 
 void Session::set_table_filter(SessionTableFilter filter) {
-    filter_cb_ = std::make_unique<SessionTableFilter>(std::move(filter));
-    sqlite3session_table_filter(session_, table_filter_shim,
-                                static_cast<void*>(filter_cb_.get()));
+    ensure_active();
+    if (!filter) {
+        sqlite3session_table_filter(impl_->session, nullptr, nullptr);
+        impl_->filter_cb = nullptr;
+        return;
+    }
+    impl_->filter_cb = std::move(filter);
+    sqlite3session_table_filter(impl_->session, &Impl::table_filter_shim,
+                                static_cast<void*>(impl_.get()));
 }
 
 // ============================================================================
@@ -124,51 +207,52 @@ void Session::set_table_filter(SessionTableFilter filter) {
 // ============================================================================
 
 Changeset Session::changeset() {
+    check_ready_for_extract();
     void* data = nullptr;
     int n = 0;
 
-    detail::AuthSink sink(db_->handle(), true);
-    int const rc = sqlite3session_changeset(session_, &n, &data);
+    detail::AuthSink sink(impl_->db_handle, true);
+    int const rc = sqlite3session_changeset(impl_->session, &n, &data);
     sink.check(rc);
-    throw_on_error(rc, db_->handle());
+    throw_on_error(rc, impl_->db_handle);
 
     return {data, n};
 }
 
 Patchset Session::patchset() {
+    check_ready_for_extract();
     void* data = nullptr;
     int n = 0;
 
-    detail::AuthSink sink(db_->handle(), true);
-    int const rc = sqlite3session_patchset(session_, &n, &data);
+    detail::AuthSink sink(impl_->db_handle, true);
+    int const rc = sqlite3session_patchset(impl_->session, &n, &data);
     sink.check(rc);
-    throw_on_error(rc, db_->handle());
+    throw_on_error(rc, impl_->db_handle);
 
     return {data, n};
 }
 
-Changeset Session::diff(std::string_view table_name, std::string_view from_db) {
+void Session::add_diff(std::string_view table_name, std::string_view from_db) {
+    check_ready_for_extract();
     std::string tbl(table_name);
     std::string from(from_db);
     char* err_msg = nullptr;
 
-    // sqlite3session_diff APPENDS the diff to the session's existing change
-    // set rather than replacing it.  A subsequent call to changeset() will
-    // therefore return all previously accumulated changes PLUS the diff
-    // computed here.  If you want only the diff, call this on a freshly
-    // created session that has no other changes attached.
-    detail::AuthSink sink(db_->handle(), true);
-    int rc = sqlite3session_diff(session_, from.c_str(), tbl.c_str(), &err_msg);
+    detail::AuthSink sink(impl_->db_handle, true);
+    int rc = sqlite3session_diff(impl_->session, from.c_str(), tbl.c_str(),
+                                 &err_msg);
     if (rc != SQLITE_OK) {
         std::string msg(err_msg ? err_msg : "diff failed");
         if (err_msg != nullptr) {
             sqlite3_free(err_msg);
         }
         sink.check(rc, msg.c_str());
-        throw Error(map_error_code(rc), std::move(msg));
+        throw_on_error(rc, msg.c_str());
     }
+}
 
-    // After diff, extract the changeset
+Changeset Session::diff(std::string_view table_name, std::string_view from_db) {
+    add_diff(table_name, from_db);
     return changeset();
 }
 
@@ -177,21 +261,23 @@ Changeset Session::diff(std::string_view table_name, std::string_view from_db) {
 // ============================================================================
 
 void Session::changeset_stream(StreamOutputFunc output) {
+    check_ready_for_extract();
     void* ctx = static_cast<void*>(&output);
-    detail::AuthSink sink(db_->handle(), true);
+    detail::AuthSink sink(impl_->db_handle, true);
     int const rc = sqlite3session_changeset_strm(
-        session_, detail::stream_output_shim, ctx);
+        impl_->session, detail::stream_output_shim, ctx);
     sink.check(rc);
-    throw_on_error(rc, db_->handle());
+    throw_on_error(rc, impl_->db_handle);
 }
 
 void Session::patchset_stream(StreamOutputFunc output) {
+    check_ready_for_extract();
     void* ctx = static_cast<void*>(&output);
-    detail::AuthSink sink(db_->handle(), true);
-    int const rc =
-        sqlite3session_patchset_strm(session_, detail::stream_output_shim, ctx);
+    detail::AuthSink sink(impl_->db_handle, true);
+    int const rc = sqlite3session_patchset_strm(
+        impl_->session, detail::stream_output_shim, ctx);
     sink.check(rc);
-    throw_on_error(rc, db_->handle());
+    throw_on_error(rc, impl_->db_handle);
 }
 
 void Session::changeset_to_stream(std::ostream& os) {
@@ -207,36 +293,48 @@ void Session::patchset_to_stream(std::ostream& os) {
 // ============================================================================
 
 bool Session::is_empty() const noexcept {
-    return sqlite3session_isempty(session_) != 0;
+    return impl_ == nullptr || impl_->session == nullptr ||
+           sqlite3session_isempty(impl_->session) != 0;
 }
 
 int64_t Session::memory_used() const noexcept {
-    return sqlite3session_memory_used(session_);
+    return (impl_ != nullptr && impl_->session != nullptr)
+               ? sqlite3session_memory_used(impl_->session)
+               : 0;
 }
 
 int64_t Session::changeset_size() const noexcept {
-    return sqlite3session_changeset_size(session_);
+    return (impl_ != nullptr && impl_->session != nullptr)
+               ? sqlite3session_changeset_size(impl_->session)
+               : 0;
 }
 
 bool Session::set_object_config(SessionObjectConfig op, bool enable) {
+    ensure_active();
     int val = enable ? 1 : 0;
-    throw_on_error(
-        sqlite3session_object_config(session_, static_cast<int>(op), &val),
-        db_->handle());
+    throw_on_error(sqlite3session_object_config(impl_->session,
+                                                static_cast<int>(op), &val),
+                   impl_->db_handle);
     return val != 0;
 }
 
 bool Session::get_object_config(SessionObjectConfig op) const {
+    ensure_active();
     int val = -1;
-    throw_on_error(
-        sqlite3session_object_config(session_, static_cast<int>(op), &val),
-        db_->handle());
+    throw_on_error(sqlite3session_object_config(impl_->session,
+                                                static_cast<int>(op), &val),
+                   impl_->db_handle);
     return val != 0;
 }
 
 void Session::set_object_config(int op, void* arg) {
-    throw_on_error(sqlite3session_object_config(session_, op, arg),
-                   db_->handle());
+    ensure_active();
+    throw_on_error(sqlite3session_object_config(impl_->session, op, arg),
+                   impl_->db_handle);
+}
+
+void Session::config(SessionConfig op, void* arg) {
+    config(static_cast<int>(op), arg);
 }
 
 void Session::config(int op, void* arg) {

@@ -312,5 +312,107 @@ TEST(StatementEdgeCaseTest, DatabaseOnMovedFromStatement) {
     EXPECT_THROW({ stmt1.database(); }, std::logic_error);
 }
 
+// ============================================================================
+// bind_blob64 / bind_text64 CopyMode lifetime safety & bind_carray Blob
+// ============================================================================
+
+TEST(StatementEdgeCaseTest, BindBlob64AndText64TransientCopiesSafely) {
+    Database db(":memory:");
+    auto stmt = db.prepare("SELECT ?, ?");
+
+    std::string text = "original-text";
+    std::vector<std::byte> blob = {std::byte{0x01}, std::byte{0x02},
+                                   std::byte{0x03}, std::byte{0x04}};
+
+    stmt.bind_text64(1, text, TextEncoding::Utf8, CopyMode::Transient);
+    stmt.bind_blob64(2, blob, CopyMode::Transient);
+
+    // Overwrite source buffers BEFORE stepping — SQLITE_TRANSIENT must have
+    // copied them so SQLite still sees the original values.
+    text.assign("MUTATED-TEXT!");
+    std::fill(blob.begin(), blob.end(), std::byte{0xFF});
+
+    ASSERT_TRUE(stmt.step());
+    EXPECT_EQ(stmt.column_text(0), "original-text");
+    auto out_blob = stmt.column_blob(1);
+    ASSERT_EQ(out_blob.size(), 4U);
+    EXPECT_EQ(out_blob[0], std::byte{0x01});
+    EXPECT_EQ(out_blob[3], std::byte{0x04});
+}
+
+TEST(StatementEdgeCaseTest, BindCArrayBlobAndCopyMode) {
+    Database db(":memory:");
+
+    std::vector<std::vector<std::byte>> blobs = {
+        {std::byte{0xAA}, std::byte{0xBB}},
+        {std::byte{0xCC}},
+        {std::byte{0xDD}, std::byte{0xEE}, std::byte{0xFF}},
+    };
+
+    auto stmt = db.prepare("SELECT length(value), hex(value) FROM carray(?)");
+    stmt.bind_carray(1, blobs);
+
+    // Mutate source vectors after binding to prove bind_carray deep-copied them
+    blobs[0][0] = std::byte{0x00};
+    blobs.clear();
+
+    std::vector<std::pair<int64_t, std::string>> rows;
+    while (stmt.step()) {
+        rows.emplace_back(stmt.column_int64(0),
+                          std::string(stmt.column_text(1)));
+    }
+    ASSERT_EQ(rows.size(), 3U);
+    EXPECT_EQ(rows[0].first, 2);
+    EXPECT_EQ(rows[0].second, "AABB");
+    EXPECT_EQ(rows[1].first, 1);
+    EXPECT_EQ(rows[1].second, "CC");
+    EXPECT_EQ(rows[2].first, 3);
+    EXPECT_EQ(rows[2].second, "DDEEFF");
+
+    // CopyMode::Transient raw pointer overload for int32 array
+    std::vector<int32_t> ints = {10, 20, 30};
+    auto s2 = db.prepare("SELECT SUM(value) FROM carray(?)");
+    s2.bind_carray(1, ints.data(), static_cast<int>(ints.size()),
+                   CArrayType::Int32, CopyMode::Transient);
+    ints[0] = 9999;
+    ASSERT_TRUE(s2.step());
+    EXPECT_EQ(s2.column_int64(0), 60);
+}
+
+TEST_F(StatementTest,
+       BindText64RejectsUnsupportedEncodingsAndNullDestructorCopies) {
+    Database db(":memory:");
+    auto stmt = db.prepare("SELECT ?1, hex(?2)");
+
+    // Unsupported TextEncoding values must be rejected with MisuseError.
+    const std::string sample = "hello";
+    EXPECT_THROW(stmt.bind_text64(1, sample, TextEncoding::Utf16Aligned),
+                 MisuseError);
+    EXPECT_THROW(stmt.bind_text64(1, sample, TextEncoding::Utf8Zt),
+                 MisuseError);
+    EXPECT_THROW(
+        stmt.bind_text64(1, sample, TextEncoding::Utf16Aligned, nullptr),
+        MisuseError);
+    EXPECT_THROW(stmt.bind_text64(1, sample, TextEncoding::Utf8Zt, nullptr),
+                 MisuseError);
+
+    // Passing nullptr to the raw-destructor overloads must default to
+    // SQLITE_TRANSIENT (deep copy), not SQLITE_STATIC.
+    std::string mutable_text = "transient_text";
+    std::vector<std::byte> mutable_blob = {std::byte{0xDE}, std::byte{0xAD},
+                                           std::byte{0xBE}, std::byte{0xEF}};
+
+    stmt.bind_text64(1, mutable_text, TextEncoding::Utf8, nullptr);
+    stmt.bind_blob64(2, mutable_blob, nullptr);
+
+    // Mutate source buffers immediately after binding.
+    mutable_text = "OVERWRITTEN___";
+    std::fill(mutable_blob.begin(), mutable_blob.end(), std::byte{0x00});
+
+    ASSERT_TRUE(stmt.step());
+    EXPECT_EQ(stmt.column_text(0), "transient_text");
+    EXPECT_EQ(stmt.column_text(1), "DEADBEEF");
+}
+
 } // anonymous namespace
 } // namespace sqlitex

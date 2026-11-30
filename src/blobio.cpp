@@ -33,6 +33,17 @@ BlobIO::BlobIO(Database& db, std::string_view db_name, std::string_view table,
     blob_ = raw;
 }
 
+Expected<BlobIO> BlobIO::try_open(Database& db, std::string_view db_name,
+                                  std::string_view table,
+                                  std::string_view column, int64_t rowid,
+                                  BlobOpenMode mode) {
+    try {
+        return BlobIO(db, db_name, table, column, rowid, mode);
+    } catch (const Error& e) {
+        return std::unexpected(e);
+    }
+}
+
 BlobIO::~BlobIO() {
     if (blob_ != nullptr) {
         sqlite3_blob_close(blob_);
@@ -60,12 +71,20 @@ BlobIO& BlobIO::operator=(BlobIO&& other) noexcept {
 // ============================================================================
 
 void BlobIO::read(std::span<std::byte> buffer, int offset) {
+    if (blob_ == nullptr) {
+        throw MisuseError(ErrorCode::Misuse,
+                          "BlobIO::read() called on a closed or null BlobIO");
+    }
     int const rc = sqlite3_blob_read(blob_, buffer.data(),
                                      static_cast<int>(buffer.size()), offset);
     throw_on_error(rc, db_->handle());
 }
 
 void BlobIO::write(std::span<const std::byte> data, int offset) {
+    if (blob_ == nullptr) {
+        throw MisuseError(ErrorCode::Misuse,
+                          "BlobIO::write() called on a closed or null BlobIO");
+    }
     int const rc = sqlite3_blob_write(blob_, data.data(),
                                       static_cast<int>(data.size()), offset);
     throw_on_error(rc, db_->handle());
@@ -76,12 +95,40 @@ void BlobIO::write(std::string_view text, int offset) {
 }
 
 int BlobIO::size() const noexcept {
-    return sqlite3_blob_bytes(blob_);
+    return blob_ != nullptr ? sqlite3_blob_bytes(blob_) : 0;
 }
 
 void BlobIO::reopen(int64_t rowid) {
+    if (blob_ == nullptr) {
+        throw MisuseError(ErrorCode::Misuse,
+                          "BlobIO::reopen() called on a closed or null BlobIO");
+    }
     int rc = sqlite3_blob_reopen(blob_, rowid);
     throw_on_error(rc, db_->handle());
+}
+
+void BlobIO::close() {
+    if (blob_ == nullptr) {
+        return;
+    }
+    sqlite3_blob* raw = std::exchange(blob_, nullptr);
+    Database* db = std::exchange(db_, nullptr);
+    int const rc = sqlite3_blob_close(raw);
+    throw_on_error(rc, db != nullptr ? db->handle() : nullptr);
+}
+
+Expected<void> BlobIO::try_close() {
+    if (blob_ == nullptr) {
+        return {};
+    }
+    sqlite3_blob* raw = std::exchange(blob_, nullptr);
+    Database* db = std::exchange(db_, nullptr);
+    int const rc = sqlite3_blob_close(raw);
+    if (rc != SQLITE_OK) {
+        return std::unexpected(
+            make_sqlite_error(rc, db != nullptr ? db->handle() : nullptr));
+    }
+    return {};
 }
 
 // ============================================================================

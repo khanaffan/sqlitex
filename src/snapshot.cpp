@@ -56,6 +56,20 @@ void Snapshot::open(Database& db, std::string_view schema) const {
     throw_on_error(rc, db.handle());
 }
 
+Expected<void> Snapshot::try_open(Database& db, std::string_view schema) const {
+    if (snapshot_ == nullptr) {
+        return std::unexpected(Error(
+            ErrorCode::Misuse, "Snapshot::open() called on a null Snapshot"));
+    }
+    std::string schema_str(schema);
+    int const rc =
+        sqlite3_snapshot_open(db.handle(), schema_str.c_str(), snapshot_);
+    if (rc != SQLITE_OK) {
+        return std::unexpected(make_sqlite_error(rc, db.handle()));
+    }
+    return {};
+}
+
 void Snapshot::recover(Database& db, std::string_view schema) {
     std::string schema_str(schema);
     int rc = sqlite3_snapshot_recover(db.handle(), schema_str.c_str());

@@ -34,6 +34,11 @@ class SQLITEX_EXPORT Backup {
            std::string_view dest_name = "main",
            std::string_view source_name = "main");
 
+    /// Non-throwing factory to begin an online backup.
+    [[nodiscard]] static Expected<Backup> try_init(
+        Database& dest, Database& source, std::string_view dest_name = "main",
+        std::string_view source_name = "main");
+
     ~Backup();
 
     // Move-only
@@ -71,6 +76,9 @@ class SQLITEX_EXPORT Backup {
     /// that would otherwise be swallowed by the destructor.
     void finish();
 
+    /// Non-throwing finish().
+    [[nodiscard]] Expected<void> try_finish();
+
     /// Number of pages still to be backed up (updated after the first step()).
     [[nodiscard]] int remaining() const noexcept;
 
@@ -86,6 +94,10 @@ class SQLITEX_EXPORT Backup {
                  std::chrono::milliseconds(50));
 
     private:
+    Backup(sqlite3_backup* backup, Database* dest) noexcept
+        : backup_(backup), dest_(dest) {
+    }
+
     sqlite3_backup* backup_ = nullptr;
     Database* dest_ = nullptr;
 };

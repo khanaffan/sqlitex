@@ -8,6 +8,7 @@
 #include <sqlite3.h>
 
 #include <cstring>
+#include <exception>
 #include <string>
 #include <utility>
 
@@ -96,14 +97,10 @@ using ChangeFilter = std::function<bool(const ChangesetIterator&)>;
 struct ApplyCtxV2 {
     ConflictHandler* conflict{};
     TableFilter* table_filter{};
+    std::exception_ptr pending_exc{};
 };
 
-int conflict_shim_v2(void* ctx, int eConflict, sqlite3_changeset_iter* pIter) {
-    auto* ac = static_cast<ApplyCtxV2*>(ctx);
-    ChangesetIterator iter = ChangesetIterator::borrow(pIter);
-    ChangesetAction action =
-        (*ac->conflict)(static_cast<ConflictType>(eConflict), iter);
-    iter.release_ownership();
+int map_action(ChangesetAction action) noexcept {
     switch (action) {
     case ChangesetAction::Omit:
         return SQLITE_CHANGESET_OMIT;
@@ -115,47 +112,82 @@ int conflict_shim_v2(void* ctx, int eConflict, sqlite3_changeset_iter* pIter) {
     return SQLITE_CHANGESET_OMIT;
 }
 
-int table_filter_shim_v2(void* ctx, const char* tbl_name) {
+int conflict_shim_v2(void* ctx, int eConflict,
+                     sqlite3_changeset_iter* pIter) noexcept {
     auto* ac = static_cast<ApplyCtxV2*>(ctx);
+    if (ac->pending_exc) {
+        return SQLITE_CHANGESET_ABORT;
+    }
+    try {
+        ChangesetIterator iter = ChangesetIterator::borrow(pIter);
+        return map_action(
+            (*ac->conflict)(static_cast<ConflictType>(eConflict), iter));
+    } catch (...) {
+        ac->pending_exc = std::current_exception();
+        return SQLITE_CHANGESET_ABORT;
+    }
+}
+
+int table_filter_shim_v2(void* ctx, const char* tbl_name) noexcept {
+    auto* ac = static_cast<ApplyCtxV2*>(ctx);
+    if (ac->pending_exc) {
+        return 0;
+    }
     if (!ac->table_filter || !(*ac->table_filter)) {
         return 1;
     }
-    return (*ac->table_filter)(std::string_view(tbl_name ? tbl_name : "")) ? 1
-                                                                           : 0;
+    try {
+        return (*ac->table_filter)(std::string_view(tbl_name ? tbl_name : ""))
+                   ? 1
+                   : 0;
+    } catch (...) {
+        if (!ac->pending_exc) {
+            ac->pending_exc = std::current_exception();
+        }
+        return 0;
+    }
 }
 
 // Combined context for apply_v3: per-change xFilter and xConflict share pCtx.
 struct ApplyCtxV3 {
     ConflictHandler* conflict{};
     ChangeFilter* change_filter{};
+    std::exception_ptr pending_exc{};
 };
 
-int change_filter_shim_v3(void* ctx, sqlite3_changeset_iter* pIter) {
+int change_filter_shim_v3(void* ctx, sqlite3_changeset_iter* pIter) noexcept {
     auto* ac = static_cast<ApplyCtxV3*>(ctx);
+    if (ac->pending_exc) {
+        return 0;
+    }
     if (!ac->change_filter || !(*ac->change_filter)) {
         return 1;
     }
-    ChangesetIterator iter = ChangesetIterator::borrow(pIter);
-    bool result = (*ac->change_filter)(iter);
-    iter.release_ownership();
-    return result ? 1 : 0;
+    try {
+        ChangesetIterator iter = ChangesetIterator::borrow(pIter);
+        return (*ac->change_filter)(iter) ? 1 : 0;
+    } catch (...) {
+        if (!ac->pending_exc) {
+            ac->pending_exc = std::current_exception();
+        }
+        return 0;
+    }
 }
 
-int conflict_shim_v3(void* ctx, int eConflict, sqlite3_changeset_iter* pIter) {
+int conflict_shim_v3(void* ctx, int eConflict,
+                     sqlite3_changeset_iter* pIter) noexcept {
     auto* ac = static_cast<ApplyCtxV3*>(ctx);
-    ChangesetIterator iter = ChangesetIterator::borrow(pIter);
-    ChangesetAction action =
-        (*ac->conflict)(static_cast<ConflictType>(eConflict), iter);
-    iter.release_ownership();
-    switch (action) {
-    case ChangesetAction::Omit:
-        return SQLITE_CHANGESET_OMIT;
-    case ChangesetAction::Replace:
-        return SQLITE_CHANGESET_REPLACE;
-    case ChangesetAction::Abort:
+    if (ac->pending_exc) {
         return SQLITE_CHANGESET_ABORT;
     }
-    return SQLITE_CHANGESET_OMIT;
+    try {
+        ChangesetIterator iter = ChangesetIterator::borrow(pIter);
+        return map_action(
+            (*ac->conflict)(static_cast<ConflictType>(eConflict), iter));
+    } catch (...) {
+        ac->pending_exc = std::current_exception();
+        return SQLITE_CHANGESET_ABORT;
+    }
 }
 
 // ============================================================================
@@ -168,79 +200,159 @@ struct ApplyStrmCtxV2 {
     StreamInputFunc* input{};
     ConflictHandler* conflict{};
     TableFilter* table_filter{};
+    std::exception_ptr pending_exc{};
 };
 
-int strm_input_shim_v2(void* ctx, void* data, int* pn) {
+int strm_input_shim_v2(void* ctx, void* data, int* pn) noexcept {
     auto* ac = static_cast<ApplyStrmCtxV2*>(ctx);
+    if (ac->pending_exc) {
+        return SQLITE_ABORT;
+    }
     return detail::stream_input_shim(ac->input, data, pn);
 }
 
-int strm_table_filter_shim(void* ctx, const char* tbl_name) {
+int strm_table_filter_shim(void* ctx, const char* tbl_name) noexcept {
     auto* ac = static_cast<ApplyStrmCtxV2*>(ctx);
+    if (ac->pending_exc) {
+        return 0;
+    }
     if (!ac->table_filter || !(*ac->table_filter)) {
         return 1;
     }
-    return (*ac->table_filter)(std::string_view(tbl_name ? tbl_name : "")) ? 1
-                                                                           : 0;
+    try {
+        return (*ac->table_filter)(std::string_view(tbl_name ? tbl_name : ""))
+                   ? 1
+                   : 0;
+    } catch (...) {
+        if (!ac->pending_exc) {
+            ac->pending_exc = std::current_exception();
+        }
+        return 0;
+    }
 }
 
 int strm_conflict_shim(void* ctx, int eConflict,
-                       sqlite3_changeset_iter* pIter) {
+                       sqlite3_changeset_iter* pIter) noexcept {
     auto* ac = static_cast<ApplyStrmCtxV2*>(ctx);
-    ChangesetIterator iter = ChangesetIterator::borrow(pIter);
-    ChangesetAction action =
-        (*ac->conflict)(static_cast<ConflictType>(eConflict), iter);
-    iter.release_ownership();
-    switch (action) {
-    case ChangesetAction::Omit:
-        return SQLITE_CHANGESET_OMIT;
-    case ChangesetAction::Replace:
-        return SQLITE_CHANGESET_REPLACE;
-    case ChangesetAction::Abort:
+    if (ac->pending_exc) {
         return SQLITE_CHANGESET_ABORT;
     }
-    return SQLITE_CHANGESET_OMIT;
+    try {
+        ChangesetIterator iter = ChangesetIterator::borrow(pIter);
+        return map_action(
+            (*ac->conflict)(static_cast<ConflictType>(eConflict), iter));
+    } catch (...) {
+        ac->pending_exc = std::current_exception();
+        return SQLITE_CHANGESET_ABORT;
+    }
 }
 
 struct ApplyStrmCtxV3 {
     StreamInputFunc* input{};
     ConflictHandler* conflict{};
     ChangeFilter* change_filter{};
+    std::exception_ptr pending_exc{};
 };
 
-int strm_input_shim_v3(void* ctx, void* data, int* pn) {
+int strm_input_shim_v3(void* ctx, void* data, int* pn) noexcept {
     auto* ac = static_cast<ApplyStrmCtxV3*>(ctx);
+    if (ac->pending_exc) {
+        return SQLITE_ABORT;
+    }
     return detail::stream_input_shim(ac->input, data, pn);
 }
 
-int strm_change_filter_shim_v3(void* ctx, sqlite3_changeset_iter* pIter) {
+int strm_change_filter_shim_v3(void* ctx,
+                               sqlite3_changeset_iter* pIter) noexcept {
     auto* ac = static_cast<ApplyStrmCtxV3*>(ctx);
+    if (ac->pending_exc) {
+        return 0;
+    }
     if (!ac->change_filter || !(*ac->change_filter)) {
         return 1;
     }
-    ChangesetIterator iter = ChangesetIterator::borrow(pIter);
-    bool result = (*ac->change_filter)(iter);
-    iter.release_ownership();
-    return result ? 1 : 0;
+    try {
+        ChangesetIterator iter = ChangesetIterator::borrow(pIter);
+        return (*ac->change_filter)(iter) ? 1 : 0;
+    } catch (...) {
+        if (!ac->pending_exc) {
+            ac->pending_exc = std::current_exception();
+        }
+        return 0;
+    }
 }
 
 int strm_conflict_shim_v3(void* ctx, int eConflict,
-                          sqlite3_changeset_iter* pIter) {
+                          sqlite3_changeset_iter* pIter) noexcept {
     auto* ac = static_cast<ApplyStrmCtxV3*>(ctx);
-    ChangesetIterator iter = ChangesetIterator::borrow(pIter);
-    ChangesetAction action =
-        (*ac->conflict)(static_cast<ConflictType>(eConflict), iter);
-    iter.release_ownership();
-    switch (action) {
-    case ChangesetAction::Omit:
-        return SQLITE_CHANGESET_OMIT;
-    case ChangesetAction::Replace:
-        return SQLITE_CHANGESET_REPLACE;
-    case ChangesetAction::Abort:
+    if (ac->pending_exc) {
         return SQLITE_CHANGESET_ABORT;
     }
-    return SQLITE_CHANGESET_OMIT;
+    try {
+        ChangesetIterator iter = ChangesetIterator::borrow(pIter);
+        return map_action(
+            (*ac->conflict)(static_cast<ConflictType>(eConflict), iter));
+    } catch (...) {
+        ac->pending_exc = std::current_exception();
+        return SQLITE_CHANGESET_ABORT;
+    }
 }
+
+/// Wrapper-controlled savepoint used whenever a filter callback is installed
+/// and `ApplyFlag::NoSavepoint` is NOT set. SQLite's `xFilter` can only return
+/// 0 (skip) rather than abort, so without an outer savepoint a throwing filter
+/// would leave earlier tables/changes committed.
+class ApplySavepointGuard {
+    public:
+    ApplySavepointGuard(sqlite3* db, bool enabled) : db_(db) {
+        if (enabled && db_ != nullptr) {
+            int const rc =
+                sqlite3_exec(db_, "SAVEPOINT \"__sqlitex_changeset_apply\"",
+                             nullptr, nullptr, nullptr);
+            if (rc == SQLITE_OK) {
+                active_ = true;
+            } else {
+                start_rc_ = rc;
+            }
+        }
+    }
+
+    ~ApplySavepointGuard() {
+        rollback();
+    }
+
+    ApplySavepointGuard(const ApplySavepointGuard&) = delete;
+    ApplySavepointGuard& operator=(const ApplySavepointGuard&) = delete;
+
+    [[nodiscard]] int start_rc() const noexcept {
+        return start_rc_;
+    }
+
+    int release() noexcept {
+        if (!active_) {
+            return SQLITE_OK;
+        }
+        active_ = false;
+        return sqlite3_exec(db_, "RELEASE \"__sqlitex_changeset_apply\"",
+                            nullptr, nullptr, nullptr);
+    }
+
+    void rollback() noexcept {
+        if (!active_) {
+            return;
+        }
+        active_ = false;
+        (void)sqlite3_exec(db_,
+                           "ROLLBACK TO \"__sqlitex_changeset_apply\";"
+                           "RELEASE \"__sqlitex_changeset_apply\";",
+                           nullptr, nullptr, nullptr);
+    }
+
+    private:
+    sqlite3* db_ = nullptr;
+    bool active_ = false;
+    int start_rc_ = SQLITE_OK;
+};
 
 struct RebaseGuard {
     void* ptr = nullptr;
@@ -263,6 +375,194 @@ void copy_rebase_buffer(std::vector<std::byte>* out, void* data, int n) {
     }
 }
 
+std::string format_apply_error(const char* op_name, int rc, Database& db) {
+    auto db_msg = db.errmsg();
+    if (!db_msg.empty() && db_msg != "not an error") {
+        return std::string(op_name) + ": " + std::string(db_msg);
+    }
+    const char* errstr = sqlite3_errstr(rc);
+    return std::string(op_name) + ": " + (errstr ? errstr : "unknown error");
+}
+
+void apply_v2_impl(Database& db, const void* data, int size,
+                   ConflictHandler conflict_handler, ApplyFlags flags,
+                   std::vector<std::byte>* rebase_out, TableFilter table_filter,
+                   const char* op_name) {
+    TableFilter tf = table_filter ? std::move(table_filter) : nullptr;
+    ApplyCtxV2 ctx{&conflict_handler, tf ? &tf : nullptr, {}};
+    RebaseGuard rebase{};
+    int n_rebase = 0;
+
+    detail::AuthSink sink(db.handle(), true);
+    ApplySavepointGuard sp(db.handle(),
+                           tf && !flags.contains(ApplyFlag::NoSavepoint));
+    if (sp.start_rc() != SQLITE_OK) {
+        sink.check(sp.start_rc());
+        throw ChangesetApplyError(
+            map_extended_error_code(sp.start_rc()),
+            format_apply_error(op_name, sp.start_rc(), db));
+    }
+
+    int rc = sqlite3changeset_apply_v2(
+        db.handle(), size, const_cast<void*>(data),
+        tf ? table_filter_shim_v2 : nullptr, conflict_shim_v2, &ctx,
+        rebase_out ? &rebase.ptr : nullptr, rebase_out ? &n_rebase : nullptr,
+        flags.raw());
+
+    if (ctx.pending_exc) {
+        sp.rollback();
+        std::rethrow_exception(ctx.pending_exc);
+    }
+    if (rc != SQLITE_OK) {
+        sp.rollback();
+        sink.check(rc);
+        throw ChangesetApplyError(map_extended_error_code(rc),
+                                  format_apply_error(op_name, rc, db));
+    }
+    rc = sp.release();
+    if (rc != SQLITE_OK) {
+        sink.check(rc);
+        throw ChangesetApplyError(map_extended_error_code(rc),
+                                  format_apply_error(op_name, rc, db));
+    }
+    copy_rebase_buffer(rebase_out, rebase.ptr, n_rebase);
+}
+
+void apply_v3_impl(Database& db, const void* data, int size,
+                   ConflictHandler conflict_handler,
+                   ChangeFilter per_change_filter, ApplyFlags flags,
+                   std::vector<std::byte>* rebase_out, const char* op_name) {
+    ChangeFilter cf =
+        per_change_filter ? std::move(per_change_filter) : nullptr;
+    ApplyCtxV3 ctx{&conflict_handler, cf ? &cf : nullptr, {}};
+    RebaseGuard rebase{};
+    int n_rebase = 0;
+
+    detail::AuthSink sink(db.handle(), true);
+    ApplySavepointGuard sp(db.handle(),
+                           cf && !flags.contains(ApplyFlag::NoSavepoint));
+    if (sp.start_rc() != SQLITE_OK) {
+        sink.check(sp.start_rc());
+        throw ChangesetApplyError(
+            map_extended_error_code(sp.start_rc()),
+            format_apply_error(op_name, sp.start_rc(), db));
+    }
+
+    int rc = sqlite3changeset_apply_v3(
+        db.handle(), size, const_cast<void*>(data),
+        cf ? change_filter_shim_v3 : nullptr, conflict_shim_v3, &ctx,
+        rebase_out ? &rebase.ptr : nullptr, rebase_out ? &n_rebase : nullptr,
+        flags.raw());
+
+    if (ctx.pending_exc) {
+        sp.rollback();
+        std::rethrow_exception(ctx.pending_exc);
+    }
+    if (rc != SQLITE_OK) {
+        sp.rollback();
+        sink.check(rc);
+        throw ChangesetApplyError(map_extended_error_code(rc),
+                                  format_apply_error(op_name, rc, db));
+    }
+    rc = sp.release();
+    if (rc != SQLITE_OK) {
+        sink.check(rc);
+        throw ChangesetApplyError(map_extended_error_code(rc),
+                                  format_apply_error(op_name, rc, db));
+    }
+    copy_rebase_buffer(rebase_out, rebase.ptr, n_rebase);
+}
+
+void apply_v2_stream_impl(Database& db, StreamInputFunc input,
+                          ConflictHandler conflict_handler, ApplyFlags flags,
+                          std::vector<std::byte>* rebase_out,
+                          TableFilter table_filter, const char* op_name) {
+    TableFilter tf = table_filter ? std::move(table_filter) : nullptr;
+    ApplyStrmCtxV2 ctx{&input, &conflict_handler, tf ? &tf : nullptr, {}};
+    RebaseGuard rebase{};
+    int n_rebase = 0;
+
+    detail::AuthSink sink(db.handle(), true);
+    ApplySavepointGuard sp(db.handle(),
+                           tf && !flags.contains(ApplyFlag::NoSavepoint));
+    if (sp.start_rc() != SQLITE_OK) {
+        sink.check(sp.start_rc());
+        throw ChangesetApplyError(
+            map_extended_error_code(sp.start_rc()),
+            format_apply_error(op_name, sp.start_rc(), db));
+    }
+
+    int rc = sqlite3changeset_apply_v2_strm(
+        db.handle(), strm_input_shim_v2, &ctx,
+        tf ? strm_table_filter_shim : nullptr, strm_conflict_shim, &ctx,
+        rebase_out ? &rebase.ptr : nullptr, rebase_out ? &n_rebase : nullptr,
+        flags.raw());
+
+    if (ctx.pending_exc) {
+        sp.rollback();
+        std::rethrow_exception(ctx.pending_exc);
+    }
+    if (rc != SQLITE_OK) {
+        sp.rollback();
+        sink.check(rc);
+        throw ChangesetApplyError(map_extended_error_code(rc),
+                                  format_apply_error(op_name, rc, db));
+    }
+    rc = sp.release();
+    if (rc != SQLITE_OK) {
+        sink.check(rc);
+        throw ChangesetApplyError(map_extended_error_code(rc),
+                                  format_apply_error(op_name, rc, db));
+    }
+    copy_rebase_buffer(rebase_out, rebase.ptr, n_rebase);
+}
+
+void apply_v3_stream_impl(Database& db, StreamInputFunc input,
+                          ConflictHandler conflict_handler,
+                          ChangeFilter per_change_filter, ApplyFlags flags,
+                          std::vector<std::byte>* rebase_out,
+                          const char* op_name) {
+    ChangeFilter cf =
+        per_change_filter ? std::move(per_change_filter) : nullptr;
+    ApplyStrmCtxV3 ctx{&input, &conflict_handler, cf ? &cf : nullptr, {}};
+    RebaseGuard rebase{};
+    int n_rebase = 0;
+
+    detail::AuthSink sink(db.handle(), true);
+    ApplySavepointGuard sp(db.handle(),
+                           cf && !flags.contains(ApplyFlag::NoSavepoint));
+    if (sp.start_rc() != SQLITE_OK) {
+        sink.check(sp.start_rc());
+        throw ChangesetApplyError(
+            map_extended_error_code(sp.start_rc()),
+            format_apply_error(op_name, sp.start_rc(), db));
+    }
+
+    int rc = sqlite3changeset_apply_v3_strm(
+        db.handle(), strm_input_shim_v3, &ctx,
+        cf ? strm_change_filter_shim_v3 : nullptr, strm_conflict_shim_v3, &ctx,
+        rebase_out ? &rebase.ptr : nullptr, rebase_out ? &n_rebase : nullptr,
+        flags.raw());
+
+    if (ctx.pending_exc) {
+        sp.rollback();
+        std::rethrow_exception(ctx.pending_exc);
+    }
+    if (rc != SQLITE_OK) {
+        sp.rollback();
+        sink.check(rc);
+        throw ChangesetApplyError(map_extended_error_code(rc),
+                                  format_apply_error(op_name, rc, db));
+    }
+    rc = sp.release();
+    if (rc != SQLITE_OK) {
+        sink.check(rc);
+        throw ChangesetApplyError(map_extended_error_code(rc),
+                                  format_apply_error(op_name, rc, db));
+    }
+    copy_rebase_buffer(rebase_out, rebase.ptr, n_rebase);
+}
+
 } // anonymous namespace
 
 // ============================================================================
@@ -274,44 +574,19 @@ void Changeset::apply(
     std::function<ChangesetAction(ConflictType, const ChangesetIterator&)>
         conflict_handler,
     std::function<bool(std::string_view)> table_filter) const {
-    TableFilter tf = table_filter ? std::move(table_filter) : nullptr;
-    ApplyCtxV2 ctx{&conflict_handler, tf ? &tf : nullptr};
-
-    detail::AuthSink sink(db.handle(), true);
-    int rc = sqlite3changeset_apply_v2(
-        db.handle(), size_, data_.get(), tf ? table_filter_shim_v2 : nullptr,
-        conflict_shim_v2, &ctx, nullptr, nullptr, 0);
-
-    if (rc != SQLITE_OK) {
-        sink.check(rc);
-        throw ChangesetApplyError(
-            ErrorCode::Error,
-            std::string("changeset apply failed: ") + std::string(db.errmsg()));
-    }
+    apply_v2_impl(db, data_.get(), size_, std::move(conflict_handler), {},
+                  nullptr, std::move(table_filter), "changeset apply failed");
 }
 
 void Changeset::apply_v2(
     Database& db,
     std::function<ChangesetAction(ConflictType, const ChangesetIterator&)>
         conflict_handler,
-    ApplyFlags flags, std::vector<std::byte>* rebase_out) const {
-    ApplyCtxV2 ctx{&conflict_handler, nullptr};
-    RebaseGuard rebase{};
-    int n_rebase = 0;
-
-    detail::AuthSink sink(db.handle(), true);
-    int rc = sqlite3changeset_apply_v2(
-        db.handle(), size_, data_.get(), nullptr, conflict_shim_v2, &ctx,
-        rebase_out ? &rebase.ptr : nullptr, rebase_out ? &n_rebase : nullptr,
-        flags.raw());
-
-    if (rc != SQLITE_OK) {
-        sink.check(rc);
-        throw ChangesetApplyError(ErrorCode::Error,
-                                  std::string("changeset apply_v2 failed: ") +
-                                      std::string(db.errmsg()));
-    }
-    copy_rebase_buffer(rebase_out, rebase.ptr, n_rebase);
+    ApplyFlags flags, std::vector<std::byte>* rebase_out,
+    std::function<bool(std::string_view)> table_filter) const {
+    apply_v2_impl(db, data_.get(), size_, std::move(conflict_handler), flags,
+                  rebase_out, std::move(table_filter),
+                  "changeset apply_v2 failed");
 }
 
 void Changeset::apply_v3(
@@ -320,25 +595,9 @@ void Changeset::apply_v3(
         conflict_handler,
     std::function<bool(const ChangesetIterator&)> per_change_filter,
     ApplyFlags flags, std::vector<std::byte>* rebase_out) const {
-    ChangeFilter cf =
-        per_change_filter ? std::move(per_change_filter) : nullptr;
-    ApplyCtxV3 ctx{&conflict_handler, cf ? &cf : nullptr};
-    RebaseGuard rebase{};
-    int n_rebase = 0;
-
-    detail::AuthSink sink(db.handle(), true);
-    int rc = sqlite3changeset_apply_v3(
-        db.handle(), size_, data_.get(), cf ? change_filter_shim_v3 : nullptr,
-        conflict_shim_v3, &ctx, rebase_out ? &rebase.ptr : nullptr,
-        rebase_out ? &n_rebase : nullptr, flags.raw());
-
-    if (rc != SQLITE_OK) {
-        sink.check(rc);
-        throw ChangesetApplyError(ErrorCode::Error,
-                                  std::string("changeset apply_v3 failed: ") +
-                                      std::string(db.errmsg()));
-    }
-    copy_rebase_buffer(rebase_out, rebase.ptr, n_rebase);
+    apply_v3_impl(db, data_.get(), size_, std::move(conflict_handler),
+                  std::move(per_change_filter), flags, rebase_out,
+                  "changeset apply_v3 failed");
 }
 
 // ============================================================================
@@ -350,45 +609,20 @@ void Changeset::apply_stream(
     std::function<ChangesetAction(ConflictType, const ChangesetIterator&)>
         conflict_handler,
     std::function<bool(std::string_view)> table_filter) {
-    TableFilter tf = table_filter ? std::move(table_filter) : nullptr;
-    ApplyStrmCtxV2 ctx{&input, &conflict_handler, tf ? &tf : nullptr};
-
-    detail::AuthSink sink(db.handle(), true);
-    int rc = sqlite3changeset_apply_strm(db.handle(), strm_input_shim_v2, &ctx,
-                                         tf ? strm_table_filter_shim : nullptr,
-                                         strm_conflict_shim, &ctx);
-
-    if (rc != SQLITE_OK) {
-        sink.check(rc);
-        throw ChangesetApplyError(
-            ErrorCode::Error, std::string("changeset apply_stream failed: ") +
-                                  std::string(db.errmsg()));
-    }
+    apply_v2_stream_impl(db, std::move(input), std::move(conflict_handler), {},
+                         nullptr, std::move(table_filter),
+                         "changeset apply_stream failed");
 }
 
 void Changeset::apply_v2_stream(
     Database& db, StreamInputFunc input,
     std::function<ChangesetAction(ConflictType, const ChangesetIterator&)>
         conflict_handler,
-    ApplyFlags flags, std::vector<std::byte>* rebase_out) {
-    ApplyStrmCtxV2 ctx{&input, &conflict_handler, nullptr};
-    RebaseGuard rebase{};
-    int n_rebase = 0;
-
-    detail::AuthSink sink(db.handle(), true);
-    int rc = sqlite3changeset_apply_v2_strm(
-        db.handle(), strm_input_shim_v2, &ctx, nullptr, strm_conflict_shim,
-        &ctx, rebase_out ? &rebase.ptr : nullptr,
-        rebase_out ? &n_rebase : nullptr, flags.raw());
-
-    if (rc != SQLITE_OK) {
-        sink.check(rc);
-        throw ChangesetApplyError(
-            ErrorCode::Error,
-            std::string("changeset apply_v2_stream failed: ") +
-                std::string(db.errmsg()));
-    }
-    copy_rebase_buffer(rebase_out, rebase.ptr, n_rebase);
+    ApplyFlags flags, std::vector<std::byte>* rebase_out,
+    std::function<bool(std::string_view)> table_filter) {
+    apply_v2_stream_impl(db, std::move(input), std::move(conflict_handler),
+                         flags, rebase_out, std::move(table_filter),
+                         "changeset apply_v2_stream failed");
 }
 
 void Changeset::apply_v3_stream(
@@ -397,27 +631,9 @@ void Changeset::apply_v3_stream(
         conflict_handler,
     std::function<bool(const ChangesetIterator&)> per_change_filter,
     ApplyFlags flags, std::vector<std::byte>* rebase_out) {
-    ChangeFilter cf =
-        per_change_filter ? std::move(per_change_filter) : nullptr;
-    ApplyStrmCtxV3 ctx{&input, &conflict_handler, cf ? &cf : nullptr};
-    RebaseGuard rebase{};
-    int n_rebase = 0;
-
-    detail::AuthSink sink(db.handle(), true);
-    int rc = sqlite3changeset_apply_v3_strm(
-        db.handle(), strm_input_shim_v3, &ctx,
-        cf ? strm_change_filter_shim_v3 : nullptr, strm_conflict_shim_v3, &ctx,
-        rebase_out ? &rebase.ptr : nullptr, rebase_out ? &n_rebase : nullptr,
-        flags.raw());
-
-    if (rc != SQLITE_OK) {
-        sink.check(rc);
-        throw ChangesetApplyError(
-            ErrorCode::Error,
-            std::string("changeset apply_v3_stream failed: ") +
-                std::string(db.errmsg()));
-    }
-    copy_rebase_buffer(rebase_out, rebase.ptr, n_rebase);
+    apply_v3_stream_impl(db, std::move(input), std::move(conflict_handler),
+                         std::move(per_change_filter), flags, rebase_out,
+                         "changeset apply_v3_stream failed");
 }
 
 // ============================================================================
@@ -452,6 +668,18 @@ void Changeset::invert_stream(StreamInputFunc input, StreamOutputFunc output) {
 Patchset::Patchset(void* data, int size) noexcept : data_(data), size_(size) {
 }
 
+Patchset Patchset::copy_from(std::span<const std::byte> data) {
+    int const sz = static_cast<int>(data.size());
+    void* buf = sqlite3_malloc64(static_cast<sqlite3_uint64>(data.size()));
+    if (!buf && !data.empty()) {
+        throw std::bad_alloc();
+    }
+    if (buf != nullptr && !data.empty()) {
+        std::memcpy(buf, data.data(), data.size());
+    }
+    return {buf, sz};
+}
+
 Patchset::Patchset(Patchset&& other) noexcept
     : data_(std::exchange(other.data_, nullptr)),
       size_(std::exchange(other.size_, 0)) {
@@ -474,25 +702,46 @@ ChangesetIterator Patchset::changes(ChangesetStartFlags flags) const {
     return ChangesetIterator(iter);
 }
 
+Patchset Patchset::concat(const Patchset& other) const {
+    void* out = nullptr;
+    int n_out = 0;
+
+    int const rc = sqlite3changeset_concat(size_, data_.get(), other.size_,
+                                           other.data_.get(), &n_out, &out);
+    throw_on_error(rc, "sqlite3changeset_concat failed");
+
+    return {out, n_out};
+}
+
 void Patchset::apply(
     Database& db,
     std::function<ChangesetAction(ConflictType, const ChangesetIterator&)>
         conflict_handler,
     std::function<bool(std::string_view)> table_filter) const {
-    TableFilter tf = table_filter ? std::move(table_filter) : nullptr;
-    ApplyCtxV2 ctx{&conflict_handler, tf ? &tf : nullptr};
+    apply_v2_impl(db, data_.get(), size_, std::move(conflict_handler), {},
+                  nullptr, std::move(table_filter), "patchset apply failed");
+}
 
-    detail::AuthSink sink(db.handle(), true);
-    int rc = sqlite3changeset_apply_v2(
-        db.handle(), size_, data_.get(), tf ? table_filter_shim_v2 : nullptr,
-        conflict_shim_v2, &ctx, nullptr, nullptr, 0);
+void Patchset::apply_v2(
+    Database& db,
+    std::function<ChangesetAction(ConflictType, const ChangesetIterator&)>
+        conflict_handler,
+    ApplyFlags flags, std::vector<std::byte>* rebase_out,
+    std::function<bool(std::string_view)> table_filter) const {
+    apply_v2_impl(db, data_.get(), size_, std::move(conflict_handler), flags,
+                  rebase_out, std::move(table_filter),
+                  "patchset apply_v2 failed");
+}
 
-    if (rc != SQLITE_OK) {
-        sink.check(rc);
-        throw ChangesetApplyError(
-            ErrorCode::Error,
-            std::string("patchset apply failed: ") + std::string(db.errmsg()));
-    }
+void Patchset::apply_v3(
+    Database& db,
+    std::function<ChangesetAction(ConflictType, const ChangesetIterator&)>
+        conflict_handler,
+    std::function<bool(const ChangesetIterator&)> per_change_filter,
+    ApplyFlags flags, std::vector<std::byte>* rebase_out) const {
+    apply_v3_impl(db, data_.get(), size_, std::move(conflict_handler),
+                  std::move(per_change_filter), flags, rebase_out,
+                  "patchset apply_v3 failed");
 }
 
 void Patchset::apply_stream(
@@ -500,20 +749,31 @@ void Patchset::apply_stream(
     std::function<ChangesetAction(ConflictType, const ChangesetIterator&)>
         conflict_handler,
     std::function<bool(std::string_view)> table_filter) {
-    TableFilter tf = table_filter ? std::move(table_filter) : nullptr;
-    ApplyStrmCtxV2 ctx{&input, &conflict_handler, tf ? &tf : nullptr};
+    apply_v2_stream_impl(db, std::move(input), std::move(conflict_handler), {},
+                         nullptr, std::move(table_filter),
+                         "patchset apply_stream failed");
+}
 
-    detail::AuthSink sink(db.handle(), true);
-    int rc = sqlite3changeset_apply_strm(db.handle(), strm_input_shim_v2, &ctx,
-                                         tf ? strm_table_filter_shim : nullptr,
-                                         strm_conflict_shim, &ctx);
+void Patchset::apply_v2_stream(
+    Database& db, StreamInputFunc input,
+    std::function<ChangesetAction(ConflictType, const ChangesetIterator&)>
+        conflict_handler,
+    ApplyFlags flags, std::vector<std::byte>* rebase_out,
+    std::function<bool(std::string_view)> table_filter) {
+    apply_v2_stream_impl(db, std::move(input), std::move(conflict_handler),
+                         flags, rebase_out, std::move(table_filter),
+                         "patchset apply_v2_stream failed");
+}
 
-    if (rc != SQLITE_OK) {
-        sink.check(rc);
-        throw ChangesetApplyError(
-            ErrorCode::Error, std::string("patchset apply_stream failed: ") +
-                                  std::string(db.errmsg()));
-    }
+void Patchset::apply_v3_stream(
+    Database& db, StreamInputFunc input,
+    std::function<ChangesetAction(ConflictType, const ChangesetIterator&)>
+        conflict_handler,
+    std::function<bool(const ChangesetIterator&)> per_change_filter,
+    ApplyFlags flags, std::vector<std::byte>* rebase_out) {
+    apply_v3_stream_impl(db, std::move(input), std::move(conflict_handler),
+                         std::move(per_change_filter), flags, rebase_out,
+                         "patchset apply_v3_stream failed");
 }
 
 } // namespace sqlitex

@@ -19,23 +19,36 @@ namespace {
 
 constexpr const char* kGeomRegistryKey = "sqlitex.rtree.geom_callbacks";
 
+struct GeomCallbackEntry {
+    RTreeGeometryCallback simple_cb;
+    RTreeGeometryStateCallback state_cb;
+};
+
 struct GeomCallbackRegistry {
-    std::unordered_map<std::string, std::unique_ptr<RTreeGeometryCallback>>
+    std::unordered_map<std::string, std::unique_ptr<GeomCallbackEntry>>
         callbacks;
 };
 
 int rtree_geom_shim(sqlite3_rtree_geometry* geom, int n_coord,
                     sqlite3_rtree_dbl* coords, int* p_res) noexcept {
-    auto* cb = static_cast<RTreeGeometryCallback*>(geom->pContext);
+    auto* entry = static_cast<GeomCallbackEntry*>(geom->pContext);
     try {
-        std::span<const double> param_span(
-            geom->aParam,
-            geom->nParam > 0 ? static_cast<std::size_t>(geom->nParam) : 0);
         std::span<const double> coord_span(
             coords, n_coord > 0 ? static_cast<std::size_t>(n_coord) : 0);
-        bool const inside = (*cb)(param_span, coord_span);
+        bool inside = false;
+        if (entry->state_cb) {
+            RTreeGeometry wrapper(geom);
+            inside = entry->state_cb(wrapper, coord_span);
+        } else {
+            std::span<const double> param_span(
+                geom->aParam,
+                geom->nParam > 0 ? static_cast<std::size_t>(geom->nParam) : 0);
+            inside = entry->simple_cb(param_span, coord_span);
+        }
         *p_res = inside ? 1 : 0;
         return SQLITE_OK;
+    } catch (const Error& e) {
+        return static_cast<int>(e.extended_error_code());
     } catch (...) {
         return SQLITE_ERROR;
     }
@@ -51,9 +64,22 @@ int rtree_query_shim(sqlite3_rtree_query_info* info) noexcept {
         RTreeQueryInfo wrapper(info);
         (*cb)(wrapper);
         return SQLITE_OK;
+    } catch (const Error& e) {
+        return static_cast<int>(e.extended_error_code());
     } catch (...) {
         return SQLITE_ERROR;
     }
+}
+
+GeomCallbackRegistry& ensure_geom_registry(Database& db) {
+    auto* registry =
+        db.get_clientdata_as<GeomCallbackRegistry>(kGeomRegistryKey);
+    if (registry == nullptr) {
+        auto owned = std::make_unique<GeomCallbackRegistry>();
+        registry = owned.get();
+        db.set_clientdata(kGeomRegistryKey, std::move(owned));
+    }
+    return *registry;
 }
 
 } // anonymous namespace
@@ -132,8 +158,23 @@ unsigned int RTreeQueryInfo::queue_count(int level) const noexcept {
     return info_->anQueue[level];
 }
 
+std::span<const unsigned int> RTreeQueryInfo::queue_counts() const noexcept {
+    if (info_->anQueue == nullptr || info_->mxLevel < 0) {
+        return {};
+    }
+    return {info_->anQueue, static_cast<std::size_t>(info_->mxLevel + 1)};
+}
+
+RTreeWithin RTreeQueryInfo::within() const noexcept {
+    return static_cast<RTreeWithin>(info_->eWithin);
+}
+
 void RTreeQueryInfo::set_within(RTreeWithin within) noexcept {
     info_->eWithin = static_cast<int>(within);
+}
+
+double RTreeQueryInfo::score() const noexcept {
+    return static_cast<double>(info_->rScore);
 }
 
 void RTreeQueryInfo::set_score(double score) noexcept {
@@ -154,40 +195,86 @@ void RTreeQueryInfo::set_user_data(void* data,
 }
 
 // ============================================================================
+// RTreeGeometry
+// ============================================================================
+
+int RTreeGeometry::param_count() const noexcept {
+    return geom_->nParam;
+}
+
+double RTreeGeometry::param(int i) const noexcept {
+    if (i < 0 || i >= geom_->nParam || geom_->aParam == nullptr) {
+        return 0.0;
+    }
+    return static_cast<double>(geom_->aParam[i]);
+}
+
+std::span<const double> RTreeGeometry::params() const noexcept {
+    if (geom_->nParam <= 0 || geom_->aParam == nullptr) {
+        return {};
+    }
+    return {geom_->aParam, static_cast<std::size_t>(geom_->nParam)};
+}
+
+void* RTreeGeometry::user_data() const noexcept {
+    return geom_->pUser;
+}
+
+void RTreeGeometry::set_user_data(void* data, void (*deleter)(void*)) noexcept {
+    if (geom_->pUser != nullptr && geom_->xDelUser != nullptr) {
+        geom_->xDelUser(geom_->pUser);
+    }
+    geom_->pUser = data;
+    geom_->xDelUser = deleter;
+}
+
+// ============================================================================
 // Registration
 // ============================================================================
 
 void register_rtree_geometry_callback(Database& db, std::string_view name,
                                       RTreeGeometryCallback callback) {
     if (!callback) {
-        throw Error(ErrorCode::Misuse,
-                    "R-Tree geometry callback must not be empty");
+        throw MisuseError(ErrorCode::Misuse,
+                          "R-Tree geometry callback must not be empty");
     }
 
-    auto* registry =
-        db.get_clientdata_as<GeomCallbackRegistry>(kGeomRegistryKey);
-    if (registry == nullptr) {
-        auto owned = std::make_unique<GeomCallbackRegistry>();
-        registry = owned.get();
-        db.set_clientdata(kGeomRegistryKey, std::move(owned));
-    }
-
+    auto& registry = ensure_geom_registry(db);
     std::string key(name);
-    auto cb_ptr = std::make_unique<RTreeGeometryCallback>(std::move(callback));
+    auto entry = std::make_unique<GeomCallbackEntry>();
+    entry->simple_cb = std::move(callback);
     int const rc = sqlite3_rtree_geometry_callback(
-        db.handle(), key.c_str(), rtree_geom_shim, cb_ptr.get());
+        db.handle(), key.c_str(), rtree_geom_shim, entry.get());
     throw_on_error(rc, db.handle());
 
     // Store after successful registration; replacing an existing key safely
     // destroys the prior callback after SQLite has switched to the new one.
-    registry->callbacks[std::move(key)] = std::move(cb_ptr);
+    registry.callbacks[std::move(key)] = std::move(entry);
+}
+
+void register_rtree_geometry_callback(Database& db, std::string_view name,
+                                      RTreeGeometryStateCallback callback) {
+    if (!callback) {
+        throw MisuseError(ErrorCode::Misuse,
+                          "R-Tree geometry callback must not be empty");
+    }
+
+    auto& registry = ensure_geom_registry(db);
+    std::string key(name);
+    auto entry = std::make_unique<GeomCallbackEntry>();
+    entry->state_cb = std::move(callback);
+    int const rc = sqlite3_rtree_geometry_callback(
+        db.handle(), key.c_str(), rtree_geom_shim, entry.get());
+    throw_on_error(rc, db.handle());
+
+    registry.callbacks[std::move(key)] = std::move(entry);
 }
 
 void register_rtree_query_callback(Database& db, std::string_view name,
                                    RTreeQueryCallback callback) {
     if (!callback) {
-        throw Error(ErrorCode::Misuse,
-                    "R-Tree query callback must not be empty");
+        throw MisuseError(ErrorCode::Misuse,
+                          "R-Tree query callback must not be empty");
     }
 
     std::string key(name);

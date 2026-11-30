@@ -369,5 +369,150 @@ TEST(FunctionTest, SetSubtypeZero) {
     EXPECT_EQ(*val, 0);
 }
 
+// ============================================================================
+// Result64 CopyMode safety, ExtendedErrorCode, set_result_str, step_raw
+// ============================================================================
+
+TEST(FunctionTest, ResultBlob64AndText64TransientCopiesSafely) {
+    Database db(":memory:");
+    db.create_function("ret_text64", 0,
+                       [](FunctionContext& ctx, std::span<const Value>) {
+                           std::string local = "transient-safe";
+                           ctx.set_result_text64(local, TextEncoding::Utf8,
+                                                 CopyMode::Transient);
+                           local.assign("CORRUPTED!!!!!");
+                       });
+    db.create_function(
+        "ret_blob64", 0, [](FunctionContext& ctx, std::span<const Value>) {
+            std::vector<std::byte> local = {std::byte{0x11}, std::byte{0x22},
+                                            std::byte{0x33}};
+            ctx.set_result_blob64(local, CopyMode::Transient);
+            std::fill(local.begin(), local.end(), std::byte{0xEE});
+        });
+
+    EXPECT_EQ(db.query_value<std::string>("SELECT ret_text64()"),
+              "transient-safe");
+    EXPECT_EQ(db.query_value<std::string>("SELECT hex(ret_blob64())"),
+              "112233");
+}
+
+TEST(FunctionTest, ResultExtendedErrorCodeAndValueRefEncoding) {
+    Database db(":memory:");
+    db.create_function(
+        "fail_unique", 0, [](FunctionContext& ctx, std::span<const Value>) {
+            ctx.set_error("custom unique error");
+            ctx.set_error_code(ExtendedErrorCode::ConstraintUnique);
+        });
+    db.create_raw_function(
+        "check_enc", 1, [](FunctionContext& ctx, std::span<const ValueRef> a) {
+            ctx.set_result(a[0].encoding() == TextEncoding::Utf8 ? 1 : 0);
+        });
+
+    EXPECT_EQ(db.query_value<int64_t>("SELECT check_enc('hello')"), 1);
+
+    try {
+        (void)db.query("SELECT fail_unique()");
+        FAIL() << "Expected ConstraintError";
+    } catch (const ConstraintError& e) {
+        EXPECT_EQ(e.extended_error_code(), ExtendedErrorCode::ConstraintUnique);
+    }
+}
+
+TEST(FunctionTest, ResultStrTransferAndCopy) {
+    Database db(":memory:");
+    db.create_function("build_str_finish", 1,
+                       [](FunctionContext& ctx, std::span<const Value> args) {
+                           SqliteStr s(ctx.db_handle());
+                           s.append("prefix:").append(args[0].get_text());
+                           ctx.set_result_str(std::move(s));
+                       });
+    db.create_function("build_str_copy", 1,
+                       [](FunctionContext& ctx, std::span<const Value> args) {
+                           SqliteStr s(ctx.db_handle());
+                           s.append("copy:").append(args[0].get_text());
+                           ctx.set_result_str(s, StrResultMode::Copy);
+                           EXPECT_TRUE(static_cast<bool>(s));
+                           EXPECT_EQ(s.view(), "copy:abc");
+                       });
+
+    EXPECT_EQ(db.query_value<std::string>("SELECT build_str_finish('xyz')"),
+              "prefix:xyz");
+    EXPECT_EQ(db.query_value<std::string>("SELECT build_str_copy('abc')"),
+              "copy:abc");
+}
+
+class RawWindowSum : public WindowFunction {
+    int64_t total_ = 0;
+
+    public:
+    void step_raw(FunctionContext&, std::span<const ValueRef> args) override {
+        total_ += args[0].as_int64();
+    }
+    void inverse_raw(FunctionContext&,
+                     std::span<const ValueRef> args) override {
+        total_ -= args[0].as_int64();
+    }
+    void value(FunctionContext& ctx) override {
+        ctx.set_result(total_);
+    }
+};
+
+TEST(FunctionTest, AggregateAndWindowRawZeroCopyOverrides) {
+    Database db(":memory:");
+    db.execute("CREATE TABLE t(v INT); INSERT INTO t VALUES (1),(2),(3),(4);");
+    db.create_window_function(
+        "raw_wsum", 1, []() { return std::make_unique<RawWindowSum>(); });
+
+    auto rows = db.query(
+        "SELECT raw_wsum(v) OVER (ORDER BY v ROWS BETWEEN 1 PRECEDING AND "
+        "CURRENT ROW) FROM t;");
+    ASSERT_EQ(rows.size(), 4U);
+    EXPECT_EQ(rows[0][0].as_int64(), 1);
+    EXPECT_EQ(rows[1][0].as_int64(), 3);
+    EXPECT_EQ(rows[2][0].as_int64(), 5);
+    EXPECT_EQ(rows[3][0].as_int64(), 7);
+}
+
+TEST(FunctionTest,
+     ResultText64RejectsUnsupportedEncodingsAndNullDestructorCopies) {
+    Database db(":memory:");
+
+    db.create_function(
+        "bad_enc_aligned", 0, [](FunctionContext& ctx, std::span<const Value>) {
+            ctx.set_result_text64("abc", TextEncoding::Utf16Aligned);
+        });
+    db.create_function(
+        "bad_enc_utf8zt", 0, [](FunctionContext& ctx, std::span<const Value>) {
+            ctx.set_result_text64("abc", TextEncoding::Utf8Zt, nullptr);
+        });
+
+    EXPECT_THROW((void)db.query_value<std::string>("SELECT bad_enc_aligned();"),
+                 Error);
+    EXPECT_THROW((void)db.query_value<std::string>("SELECT bad_enc_utf8zt();"),
+                 Error);
+
+    // Passing nullptr to raw-destructor overloads must copy immediately
+    // (SQLITE_TRANSIENT), so overwriting stack buffers before returning is
+    // safe.
+    db.create_function(
+        "null_dtor_text", 0, [](FunctionContext& ctx, std::span<const Value>) {
+            std::string buf = "copied_text";
+            ctx.set_result_text64(buf, TextEncoding::Utf8, nullptr);
+            std::fill(buf.begin(), buf.end(), 'X');
+        });
+    db.create_function(
+        "null_dtor_blob", 0, [](FunctionContext& ctx, std::span<const Value>) {
+            std::vector<std::byte> buf = {std::byte{0xCA}, std::byte{0xFE}};
+            ctx.set_result_blob64(buf, nullptr);
+            buf[0] = std::byte{0x00};
+            buf[1] = std::byte{0x00};
+        });
+
+    EXPECT_EQ(db.query_value<std::string>("SELECT null_dtor_text();"),
+              "copied_text");
+    EXPECT_EQ(db.query_value<std::string>("SELECT hex(null_dtor_blob());"),
+              "CAFE");
+}
+
 } // namespace
 } // namespace sqlitex

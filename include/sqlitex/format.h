@@ -113,6 +113,8 @@ namespace sqlitex {
 [[nodiscard]] constexpr std::string_view to_string_view(
     TxnState state) noexcept {
     switch (state) {
+    case TxnState::NoSuchSchema:
+        return "NoSuchSchema";
     case TxnState::None:
         return "None";
     case TxnState::Read:
@@ -137,6 +139,200 @@ namespace sqlitex {
 }
 
 [[nodiscard]] constexpr std::string_view to_string_view(
+    TextEncoding encoding) noexcept {
+    switch (encoding) {
+    case TextEncoding::Utf8:
+        return "UTF-8";
+    case TextEncoding::Utf16Le:
+        return "UTF-16LE";
+    case TextEncoding::Utf16Be:
+        return "UTF-16BE";
+    case TextEncoding::Utf16:
+        return "UTF-16";
+    case TextEncoding::Utf16Aligned:
+        return "UTF-16-ALIGNED";
+    case TextEncoding::Utf8Zt:
+        return "UTF-8-ZT";
+    }
+    return "Unknown";
+}
+
+[[nodiscard]] constexpr std::string_view to_string_view(
+    ExtendedErrorCode code) noexcept {
+    switch (code) {
+    case ExtendedErrorCode::Ok:
+        return "Ok";
+    case ExtendedErrorCode::Error:
+        return "Error";
+    case ExtendedErrorCode::ErrorMissingCollSeq:
+        return "ErrorMissingCollSeq";
+    case ExtendedErrorCode::ErrorRetry:
+        return "ErrorRetry";
+    case ExtendedErrorCode::ErrorSnapshot:
+        return "ErrorSnapshot";
+    case ExtendedErrorCode::ErrorReserveSize:
+        return "ErrorReserveSize";
+    case ExtendedErrorCode::ErrorKey:
+        return "ErrorKey";
+    case ExtendedErrorCode::ErrorUnable:
+        return "ErrorUnable";
+    case ExtendedErrorCode::IoErrRead:
+        return "IoErrRead";
+    case ExtendedErrorCode::IoErrShortRead:
+        return "IoErrShortRead";
+    case ExtendedErrorCode::IoErrWrite:
+        return "IoErrWrite";
+    case ExtendedErrorCode::IoErrFsync:
+        return "IoErrFsync";
+    case ExtendedErrorCode::IoErrDirFsync:
+        return "IoErrDirFsync";
+    case ExtendedErrorCode::IoErrTruncate:
+        return "IoErrTruncate";
+    case ExtendedErrorCode::IoErrFstat:
+        return "IoErrFstat";
+    case ExtendedErrorCode::IoErrUnlock:
+        return "IoErrUnlock";
+    case ExtendedErrorCode::IoErrRdLock:
+        return "IoErrRdLock";
+    case ExtendedErrorCode::IoErrDelete:
+        return "IoErrDelete";
+    case ExtendedErrorCode::IoErrBlocked:
+        return "IoErrBlocked";
+    case ExtendedErrorCode::IoErrNoMem:
+        return "IoErrNoMem";
+    case ExtendedErrorCode::IoErrAccess:
+        return "IoErrAccess";
+    case ExtendedErrorCode::IoErrCheckReservedLock:
+        return "IoErrCheckReservedLock";
+    case ExtendedErrorCode::IoErrLock:
+        return "IoErrLock";
+    case ExtendedErrorCode::IoErrClose:
+        return "IoErrClose";
+    case ExtendedErrorCode::IoErrDirClose:
+        return "IoErrDirClose";
+    case ExtendedErrorCode::IoErrShmOpen:
+        return "IoErrShmOpen";
+    case ExtendedErrorCode::IoErrShmSize:
+        return "IoErrShmSize";
+    case ExtendedErrorCode::IoErrShmLock:
+        return "IoErrShmLock";
+    case ExtendedErrorCode::IoErrShmMap:
+        return "IoErrShmMap";
+    case ExtendedErrorCode::IoErrSeek:
+        return "IoErrSeek";
+    case ExtendedErrorCode::IoErrDeleteNoEnt:
+        return "IoErrDeleteNoEnt";
+    case ExtendedErrorCode::IoErrMmap:
+        return "IoErrMmap";
+    case ExtendedErrorCode::IoErrGetTempPath:
+        return "IoErrGetTempPath";
+    case ExtendedErrorCode::IoErrConvPath:
+        return "IoErrConvPath";
+    case ExtendedErrorCode::IoErrVNode:
+        return "IoErrVNode";
+    case ExtendedErrorCode::IoErrAuth:
+        return "IoErrAuth";
+    case ExtendedErrorCode::IoErrBeginAtomic:
+        return "IoErrBeginAtomic";
+    case ExtendedErrorCode::IoErrCommitAtomic:
+        return "IoErrCommitAtomic";
+    case ExtendedErrorCode::IoErrRollbackAtomic:
+        return "IoErrRollbackAtomic";
+    case ExtendedErrorCode::IoErrData:
+        return "IoErrData";
+    case ExtendedErrorCode::IoErrCorruptFs:
+        return "IoErrCorruptFs";
+    case ExtendedErrorCode::IoErrInPage:
+        return "IoErrInPage";
+    case ExtendedErrorCode::IoErrBadKey:
+        return "IoErrBadKey";
+    case ExtendedErrorCode::IoErrCodec:
+        return "IoErrCodec";
+    case ExtendedErrorCode::LockedSharedCache:
+        return "LockedSharedCache";
+    case ExtendedErrorCode::LockedVTab:
+        return "LockedVTab";
+    case ExtendedErrorCode::BusyRecovery:
+        return "BusyRecovery";
+    case ExtendedErrorCode::BusySnapshot:
+        return "BusySnapshot";
+    case ExtendedErrorCode::BusyTimeout:
+        return "BusyTimeout";
+    case ExtendedErrorCode::CantOpenNoTempDir:
+        return "CantOpenNoTempDir";
+    case ExtendedErrorCode::CantOpenIsDir:
+        return "CantOpenIsDir";
+    case ExtendedErrorCode::CantOpenFullPath:
+        return "CantOpenFullPath";
+    case ExtendedErrorCode::CantOpenConvPath:
+        return "CantOpenConvPath";
+    case ExtendedErrorCode::CantOpenDirtyWal:
+        return "CantOpenDirtyWal";
+    case ExtendedErrorCode::CantOpenSymlink:
+        return "CantOpenSymlink";
+    case ExtendedErrorCode::CorruptVTab:
+        return "CorruptVTab";
+    case ExtendedErrorCode::CorruptSequence:
+        return "CorruptSequence";
+    case ExtendedErrorCode::CorruptIndex:
+        return "CorruptIndex";
+    case ExtendedErrorCode::ReadOnlyRecovery:
+        return "ReadOnlyRecovery";
+    case ExtendedErrorCode::ReadOnlyCantLock:
+        return "ReadOnlyCantLock";
+    case ExtendedErrorCode::ReadOnlyRollback:
+        return "ReadOnlyRollback";
+    case ExtendedErrorCode::ReadOnlyDbMoved:
+        return "ReadOnlyDbMoved";
+    case ExtendedErrorCode::ReadOnlyCantInit:
+        return "ReadOnlyCantInit";
+    case ExtendedErrorCode::ReadOnlyDirectory:
+        return "ReadOnlyDirectory";
+    case ExtendedErrorCode::AbortRollback:
+        return "AbortRollback";
+    case ExtendedErrorCode::ConstraintCheck:
+        return "ConstraintCheck";
+    case ExtendedErrorCode::ConstraintCommitHook:
+        return "ConstraintCommitHook";
+    case ExtendedErrorCode::ConstraintForeignKey:
+        return "ConstraintForeignKey";
+    case ExtendedErrorCode::ConstraintFunction:
+        return "ConstraintFunction";
+    case ExtendedErrorCode::ConstraintNotNull:
+        return "ConstraintNotNull";
+    case ExtendedErrorCode::ConstraintPrimaryKey:
+        return "ConstraintPrimaryKey";
+    case ExtendedErrorCode::ConstraintTrigger:
+        return "ConstraintTrigger";
+    case ExtendedErrorCode::ConstraintUnique:
+        return "ConstraintUnique";
+    case ExtendedErrorCode::ConstraintVTab:
+        return "ConstraintVTab";
+    case ExtendedErrorCode::ConstraintRowId:
+        return "ConstraintRowId";
+    case ExtendedErrorCode::ConstraintPinned:
+        return "ConstraintPinned";
+    case ExtendedErrorCode::ConstraintDataType:
+        return "ConstraintDataType";
+    case ExtendedErrorCode::NoticeRecoverWal:
+        return "NoticeRecoverWal";
+    case ExtendedErrorCode::NoticeRecoverRollback:
+        return "NoticeRecoverRollback";
+    case ExtendedErrorCode::NoticeRbu:
+        return "NoticeRbu";
+    case ExtendedErrorCode::WarningAutoIndex:
+        return "WarningAutoIndex";
+    case ExtendedErrorCode::AuthUser:
+        return "AuthUser";
+    case ExtendedErrorCode::OkLoadPermanently:
+        return "OkLoadPermanently";
+    case ExtendedErrorCode::OkSymlink:
+        return "OkSymlink";
+    }
+    return to_string_view(primary_error_code(code));
+}
+
+[[nodiscard]] constexpr std::string_view to_string_view(
     BackupStepResult result) noexcept {
     switch (result) {
     case BackupStepResult::More:
@@ -158,6 +354,25 @@ struct std::formatter<sqlitex::ErrorCode> : std::formatter<std::string_view> {
     auto format(sqlitex::ErrorCode code, std::format_context& ctx) const {
         return std::formatter<std::string_view>::format(
             sqlitex::to_string_view(code), ctx);
+    }
+};
+
+template <>
+struct std::formatter<sqlitex::ExtendedErrorCode>
+    : std::formatter<std::string_view> {
+    auto format(sqlitex::ExtendedErrorCode code,
+                std::format_context& ctx) const {
+        return std::formatter<std::string_view>::format(
+            sqlitex::to_string_view(code), ctx);
+    }
+};
+
+template <>
+struct std::formatter<sqlitex::TextEncoding>
+    : std::formatter<std::string_view> {
+    auto format(sqlitex::TextEncoding enc, std::format_context& ctx) const {
+        return std::formatter<std::string_view>::format(
+            sqlitex::to_string_view(enc), ctx);
     }
 };
 

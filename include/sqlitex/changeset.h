@@ -142,19 +142,25 @@ class SQLITEX_EXPORT Changeset {
     // === Apply ===
 
     /// Apply changeset to a database with conflict handling.
+    /// If `table_filter` or `conflict_handler` throws, all applied changes are
+    /// rolled back via an internal savepoint before rethrowing.
     void apply(
         Database& db,
         std::function<ChangesetAction(ConflictType, const ChangesetIterator&)>
             conflict_handler,
         std::function<bool(std::string_view)> table_filter = {}) const;
 
-    /// Apply with additional flags and optional rebase output.
+    /// Apply with additional flags, optional rebase output, and optional table
+    /// filter. If `table_filter` throws and `ApplyFlag::NoSavepoint` is NOT
+    /// set, all applied changes are rolled back via a wrapper savepoint before
+    /// rethrowing. When `ApplyFlag::NoSavepoint` IS set, the caller is
+    /// responsible for rolling back its enclosing transaction upon exception.
     void apply_v2(
         Database& db,
         std::function<ChangesetAction(ConflictType, const ChangesetIterator&)>
             conflict_handler,
-        ApplyFlags flags = {},
-        std::vector<std::byte>* rebase_out = nullptr) const;
+        ApplyFlags flags = {}, std::vector<std::byte>* rebase_out = nullptr,
+        std::function<bool(std::string_view)> table_filter = {}) const;
 
     /// Apply with per-change filter (v3 API) and optional rebase output.
     void apply_v3(
@@ -174,12 +180,14 @@ class SQLITEX_EXPORT Changeset {
             conflict_handler,
         std::function<bool(std::string_view)> table_filter = {});
 
-    /// Stream-apply with additional flags and optional rebase output.
+    /// Stream-apply with additional flags, optional rebase output, and
+    /// optional table filter.
     static void apply_v2_stream(
         Database& db, StreamInputFunc input,
         std::function<ChangesetAction(ConflictType, const ChangesetIterator&)>
             conflict_handler,
-        ApplyFlags flags = {}, std::vector<std::byte>* rebase_out = nullptr);
+        ApplyFlags flags = {}, std::vector<std::byte>* rebase_out = nullptr,
+        std::function<bool(std::string_view)> table_filter = {});
 
     /// Stream-apply with per-change filter (v3 streaming API) and optional
     /// rebase output.
@@ -231,6 +239,16 @@ class SQLITEX_EXPORT Patchset {
     /// Take ownership of a patchset blob.
     Patchset(void* data, int size) noexcept;
 
+    /// Create a Patchset by copying bytes from a span or byte range.
+    [[nodiscard]] static Patchset copy_from(std::span<const std::byte> data);
+
+    template <ConstByteRange R>
+        requires(
+            !std::same_as<std::remove_cvref_t<R>, std::span<const std::byte>>)
+    [[nodiscard]] static Patchset copy_from(const R& data) {
+        return copy_from(to_const_bytes(data));
+    }
+
     ~Patchset() = default;
 
     // Move-only
@@ -264,6 +282,9 @@ class SQLITEX_EXPORT Patchset {
     [[nodiscard]] ChangesetIterator changes(
         ChangesetStartFlags flags = {}) const;
 
+    /// Concatenate two patchsets into a new patchset.
+    [[nodiscard]] Patchset concat(const Patchset& other) const;
+
     /// Apply patchset to a database.
     void apply(
         Database& db,
@@ -271,12 +292,48 @@ class SQLITEX_EXPORT Patchset {
             conflict_handler,
         std::function<bool(std::string_view)> table_filter = {}) const;
 
+    /// Apply patchset with flags, optional rebase output, and optional table
+    /// filter.
+    void apply_v2(
+        Database& db,
+        std::function<ChangesetAction(ConflictType, const ChangesetIterator&)>
+            conflict_handler,
+        ApplyFlags flags = {}, std::vector<std::byte>* rebase_out = nullptr,
+        std::function<bool(std::string_view)> table_filter = {}) const;
+
+    /// Apply patchset with per-change filter (v3 API) and optional rebase
+    /// output.
+    void apply_v3(
+        Database& db,
+        std::function<ChangesetAction(ConflictType, const ChangesetIterator&)>
+            conflict_handler,
+        std::function<bool(const ChangesetIterator&)> per_change_filter = {},
+        ApplyFlags flags = {},
+        std::vector<std::byte>* rebase_out = nullptr) const;
+
     /// Stream-apply a patchset from an input callback.
     static void apply_stream(
         Database& db, StreamInputFunc input,
         std::function<ChangesetAction(ConflictType, const ChangesetIterator&)>
             conflict_handler,
         std::function<bool(std::string_view)> table_filter = {});
+
+    /// Stream-apply a patchset with flags, optional rebase output, and
+    /// optional table filter.
+    static void apply_v2_stream(
+        Database& db, StreamInputFunc input,
+        std::function<ChangesetAction(ConflictType, const ChangesetIterator&)>
+            conflict_handler,
+        ApplyFlags flags = {}, std::vector<std::byte>* rebase_out = nullptr,
+        std::function<bool(std::string_view)> table_filter = {});
+
+    /// Stream-apply a patchset with per-change filter (v3 streaming API).
+    static void apply_v3_stream(
+        Database& db, StreamInputFunc input,
+        std::function<ChangesetAction(ConflictType, const ChangesetIterator&)>
+            conflict_handler,
+        std::function<bool(const ChangesetIterator&)> per_change_filter = {},
+        ApplyFlags flags = {}, std::vector<std::byte>* rebase_out = nullptr);
 
     private:
     struct Deleter {

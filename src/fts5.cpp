@@ -2,6 +2,8 @@
 #include "sqlitex/database.h"
 #include "sqlitex/error.h"
 
+#include "db_internal.h"
+
 #include <sqlite3.h>
 
 #include <memory>
@@ -114,6 +116,8 @@ void aux_function_shim(const Fts5ExtensionApi* pApi, Fts5Context* pFts,
         (*fn)(fts5_ctx, sql_ctx, args);
     } catch (const Error& e) {
         sqlite3_result_error(pCtx, e.what(), -1);
+        sqlite3_result_error_code(pCtx,
+                                  static_cast<int>(e.extended_error_code()));
     } catch (const std::exception& e) {
         sqlite3_result_error(pCtx, e.what(), -1);
     } catch (...) {
@@ -328,10 +332,121 @@ void* Fts5ExtensionContext::get_auxdata(bool clear) const noexcept {
 }
 
 // ============================================================================
+// Fts5TokenizerInstance
+// ============================================================================
+
+struct Fts5TokenizerInstance::Impl {
+    bool is_v2 = false;
+    fts5_tokenizer_v2 tok_v2{};
+    fts5_tokenizer tok_v1{};
+    ::Fts5Tokenizer* instance = nullptr;
+    std::shared_ptr<detail::DbLifetime> lifetime{};
+    detail::DbLifetime::Token dep_token = 0;
+
+    void destroy_instance() noexcept {
+        if (instance != nullptr) {
+            if (is_v2) {
+                tok_v2.xDelete(instance);
+            } else {
+                tok_v1.xDelete(instance);
+            }
+            instance = nullptr;
+        }
+    }
+
+    ~Impl() {
+        if (lifetime && dep_token != 0) {
+            lifetime->unregister(dep_token);
+            dep_token = 0;
+        }
+        destroy_instance();
+    }
+};
+
+Fts5TokenizerInstance::Fts5TokenizerInstance(
+    std::shared_ptr<Impl> impl) noexcept
+    : impl_(std::move(impl)) {
+}
+
+Fts5TokenizerInstance::~Fts5TokenizerInstance() {
+    if (impl_) {
+        if (impl_->lifetime && impl_->dep_token != 0) {
+            impl_->lifetime->unregister(impl_->dep_token);
+            impl_->dep_token = 0;
+        }
+        impl_->destroy_instance();
+        impl_.reset();
+    }
+}
+
+Fts5TokenizerInstance::Fts5TokenizerInstance(
+    Fts5TokenizerInstance&& other) noexcept = default;
+
+Fts5TokenizerInstance& Fts5TokenizerInstance::operator=(
+    Fts5TokenizerInstance&& other) noexcept {
+    if (this != &other) {
+        if (impl_) {
+            if (impl_->lifetime && impl_->dep_token != 0) {
+                impl_->lifetime->unregister(impl_->dep_token);
+                impl_->dep_token = 0;
+            }
+            impl_->destroy_instance();
+        }
+        impl_ = std::move(other.impl_);
+    }
+    return *this;
+}
+
+Fts5TokenizerInstance::operator bool() const noexcept {
+    return impl_ != nullptr && impl_->instance != nullptr;
+}
+
+void Fts5TokenizerInstance::tokenize(Fts5TokenizeFlags flags,
+                                     std::string_view text,
+                                     const Fts5TokenEmit& on_token,
+                                     std::string_view locale) const {
+    if (!impl_ || impl_->instance == nullptr ||
+        (impl_->lifetime && impl_->lifetime->is_closed())) {
+        throw MisuseError(
+            ErrorCode::Misuse,
+            "Fts5TokenizerInstance::tokenize() called on null or closed "
+            "instance");
+    }
+    int rc = SQLITE_OK;
+    if (impl_->is_v2) {
+        rc = impl_->tok_v2.xTokenize(
+            impl_->instance, const_cast<Fts5TokenEmit*>(&on_token), flags.raw(),
+            text.empty() ? "" : text.data(), static_cast<int>(text.size()),
+            locale.empty() ? nullptr : locale.data(),
+            static_cast<int>(locale.size()), emit_to_c_callback);
+    } else {
+        rc = impl_->tok_v1.xTokenize(
+            impl_->instance, const_cast<Fts5TokenEmit*>(&on_token), flags.raw(),
+            text.empty() ? "" : text.data(), static_cast<int>(text.size()),
+            emit_to_c_callback);
+    }
+    if (rc != SQLITE_OK && rc != SQLITE_DONE) {
+        throw_on_error(rc, "FTS5 tokenizer xTokenize failed");
+    }
+}
+
+// ============================================================================
 // Fts5Api
 // ============================================================================
 
+void Fts5Api::ensure_open() const {
+    auto lt = std::static_pointer_cast<detail::DbLifetime>(db_lifetime_);
+    if (api_ == nullptr || (lt && lt->is_closed())) {
+        throw MisuseError(ErrorCode::Misuse,
+                          "Fts5Api: database connection is closed");
+    }
+}
+
 Fts5Api Fts5Api::from_database(Database& db) {
+    if (!db) {
+        throw MisuseError(ErrorCode::Misuse,
+                          "Fts5Api::from_database() on closed database");
+    }
     sqlite3_stmt* stmt = nullptr;
     int rc =
         sqlite3_prepare_v2(db.handle(), "SELECT fts5(?1)", -1, &stmt, nullptr);
@@ -352,17 +467,30 @@ Fts5Api Fts5Api::from_database(Database& db) {
     if (p_api == nullptr) {
         throw Error(ErrorCode::Error, "Failed to retrieve FTS5 API pointer");
     }
-    return Fts5Api(p_api);
+    return Fts5Api(p_api, detail::DatabaseAccess::lifetime(db));
+}
+
+Fts5Api::operator bool() const noexcept {
+    auto lt = std::static_pointer_cast<detail::DbLifetime>(db_lifetime_);
+    return api_ != nullptr && (!lt || !lt->is_closed());
+}
+
+fts5_api* Fts5Api::handle() const noexcept {
+    return static_cast<bool>(*this) ? api_ : nullptr;
 }
 
 int Fts5Api::version() const noexcept {
-    return api_ ? api_->iVersion : 0;
+    if (!static_cast<bool>(*this)) {
+        return 0;
+    }
+    return api_->iVersion;
 }
 
 void Fts5Api::create_tokenizer(std::string_view name,
                                Fts5TokenizerFactory factory) {
+    ensure_open();
     if (!factory) {
-        throw Error(ErrorCode::Misuse, "FTS5 tokenizer factory is empty");
+        throw MisuseError(ErrorCode::Misuse, "FTS5 tokenizer factory is empty");
     }
     std::string name_str(name);
     auto owned = std::make_unique<Fts5TokenizerFactory>(std::move(factory));
@@ -389,6 +517,7 @@ void Fts5Api::create_tokenizer(std::string_view name,
 }
 
 bool Fts5Api::has_tokenizer(std::string_view name) const {
+    ensure_open();
     std::string name_str(name);
     void* user_data = nullptr;
     if (api_->iVersion >= 3 && api_->xFindTokenizer_v2 != nullptr) {
@@ -402,11 +531,10 @@ bool Fts5Api::has_tokenizer(std::string_view name) const {
            SQLITE_OK;
 }
 
-void Fts5Api::tokenize_with(std::string_view tokenizer_name,
-                            std::span<const std::string_view> args,
-                            Fts5TokenizeFlags flags, std::string_view text,
-                            const Fts5TokenEmit& on_token,
-                            std::string_view locale) const {
+Fts5TokenizerInstance Fts5Api::find_tokenizer(
+    std::string_view tokenizer_name,
+    std::span<const std::string_view> args) const {
+    ensure_open();
     std::string name_str(tokenizer_name);
     std::vector<std::string> owned_args;
     owned_args.reserve(args.size());
@@ -417,37 +545,41 @@ void Fts5Api::tokenize_with(std::string_view tokenizer_name,
         c_args.push_back(owned_args.back().c_str());
     }
 
+    auto impl = std::make_shared<Fts5TokenizerInstance::Impl>();
+    auto lt = std::static_pointer_cast<detail::DbLifetime>(db_lifetime_);
+    auto register_lifetime = [&]() {
+        impl->lifetime = lt;
+        if (lt) {
+            std::weak_ptr<Fts5TokenizerInstance::Impl> weak = impl;
+            impl->dep_token = lt->register_dependent([weak]() {
+                if (auto locked = weak.lock()) {
+                    locked->destroy_instance();
+                }
+            });
+        }
+    };
+
     void* user_data = nullptr;
     if (api_->iVersion >= 3 && api_->xFindTokenizer_v2 != nullptr) {
         fts5_tokenizer_v2* tok = nullptr;
         int rc =
             api_->xFindTokenizer_v2(api_, name_str.c_str(), &user_data, &tok);
         throw_on_error(rc, "FTS5 xFindTokenizer_v2 failed");
+        if (tok == nullptr) {
+            throw Error(ErrorCode::Error,
+                        "FTS5 xFindTokenizer_v2 returned null vtable");
+        }
 
         ::Fts5Tokenizer* inst = nullptr;
         rc = tok->xCreate(user_data, c_args.empty() ? nullptr : c_args.data(),
                           static_cast<int>(c_args.size()), &inst);
         throw_on_error(rc, "FTS5 tokenizer xCreate failed");
 
-        struct TokGuard {
-            fts5_tokenizer_v2* t;
-            ::Fts5Tokenizer* i;
-            ~TokGuard() {
-                if (i != nullptr) {
-                    t->xDelete(i);
-                }
-            }
-        } guard{tok, inst};
-
-        rc = tok->xTokenize(
-            inst, const_cast<Fts5TokenEmit*>(&on_token), flags.raw(),
-            text.empty() ? "" : text.data(), static_cast<int>(text.size()),
-            locale.empty() ? nullptr : locale.data(),
-            static_cast<int>(locale.size()), emit_to_c_callback);
-        if (rc != SQLITE_OK && rc != SQLITE_DONE) {
-            throw_on_error(rc, "FTS5 tokenizer xTokenize failed");
-        }
-        return;
+        impl->is_v2 = true;
+        impl->tok_v2 = *tok;
+        impl->instance = inst;
+        register_lifetime();
+        return Fts5TokenizerInstance(std::move(impl));
     }
 
     fts5_tokenizer tok{};
@@ -459,27 +591,27 @@ void Fts5Api::tokenize_with(std::string_view tokenizer_name,
                      static_cast<int>(c_args.size()), &inst);
     throw_on_error(rc, "FTS5 tokenizer xCreate failed");
 
-    struct TokGuardV1 {
-        fts5_tokenizer* t;
-        ::Fts5Tokenizer* i;
-        ~TokGuardV1() {
-            if (i != nullptr) {
-                t->xDelete(i);
-            }
-        }
-    } guard{&tok, inst};
+    impl->is_v2 = false;
+    impl->tok_v1 = tok;
+    impl->instance = inst;
+    register_lifetime();
+    return Fts5TokenizerInstance(std::move(impl));
+}
 
-    rc = tok.xTokenize(inst, const_cast<Fts5TokenEmit*>(&on_token), flags.raw(),
-                       text.empty() ? "" : text.data(),
-                       static_cast<int>(text.size()), emit_to_c_callback);
-    if (rc != SQLITE_OK && rc != SQLITE_DONE) {
-        throw_on_error(rc, "FTS5 tokenizer xTokenize failed");
-    }
+void Fts5Api::tokenize_with(std::string_view tokenizer_name,
+                            std::span<const std::string_view> args,
+                            Fts5TokenizeFlags flags, std::string_view text,
+                            const Fts5TokenEmit& on_token,
+                            std::string_view locale) const {
+    auto inst = find_tokenizer(tokenizer_name, args);
+    inst.tokenize(flags, text, on_token, locale);
 }
 
 void Fts5Api::create_function(std::string_view name, Fts5AuxFunction fn) {
+    ensure_open();
     if (!fn) {
-        throw Error(ErrorCode::Misuse, "FTS5 auxiliary function is empty");
+        throw MisuseError(ErrorCode::Misuse,
+                          "FTS5 auxiliary function is empty");
     }
     std::string name_str(name);
     auto owned = std::make_unique<Fts5AuxFunction>(std::move(fn));

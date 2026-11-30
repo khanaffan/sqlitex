@@ -369,5 +369,83 @@ TEST_F(BlobIOTest, RowidFromStatementUsedInBlobIO) {
     EXPECT_EQ(text, "new content here");
 }
 
+TEST_F(BlobIOTest, TryOpenCloseTryCloseAndNullGuards) {
+    auto ok_blob = BlobIO::try_open(db_, "main", "docs", "content", 1,
+                                    BlobOpenMode::ReadOnly);
+    ASSERT_TRUE(ok_blob.has_value());
+    EXPECT_EQ(ok_blob->size(), 256);
+    EXPECT_TRUE(ok_blob->try_close().has_value());
+    EXPECT_FALSE(*ok_blob);
+
+    // Calling operations on a closed/empty BlobIO: size() safely returns 0;
+    // read/write/reopen throw MisuseError.
+    EXPECT_EQ(ok_blob->size(), 0);
+    std::array<std::byte, 4> buf{};
+    EXPECT_THROW(ok_blob->read(buf, 0), MisuseError);
+    EXPECT_THROW(ok_blob->write(buf, 0), MisuseError);
+    EXPECT_THROW(ok_blob->reopen(1), MisuseError);
+
+    // Explicit close() succeeds and makes handle empty
+    BlobIO b2(db_, "main", "docs", "content", 2);
+    EXPECT_NO_THROW(b2.close());
+    EXPECT_FALSE(b2);
+    EXPECT_NO_THROW(b2.close()); // idempotent
+
+    // try_open on missing row returns unexpected error
+    auto bad = BlobIO::try_open(db_, "main", "docs", "content", 9999);
+    EXPECT_FALSE(bad.has_value());
+}
+
+TEST_F(BlobIOTest, PersistentAuthorizerControlsBlobIOAccess) {
+    // 1. Denying Read blocks both ReadOnly and ReadWrite BlobIO.
+    db_.set_authorizer([](const AuthorizerRequest& req) -> AuthorizerResult {
+        if (req.action == AuthorizerAction::Read && req.arg1 == "docs" &&
+            req.arg2 == "content") {
+            return AuthorizerResult::Deny;
+        }
+        return AuthorizerResult::Allow;
+    });
+    EXPECT_THROW(
+        BlobIO(db_, "main", "docs", "content", 1, BlobOpenMode::ReadOnly),
+        AuthError);
+    EXPECT_THROW(
+        BlobIO(db_, "main", "docs", "content", 1, BlobOpenMode::ReadWrite),
+        AuthError);
+
+    // 2. Allowing Read but denying Update allows ReadOnly and blocks ReadWrite.
+    db_.set_authorizer([](const AuthorizerRequest& req) -> AuthorizerResult {
+        if (req.action == AuthorizerAction::Update && req.arg1 == "docs" &&
+            req.arg2 == "content") {
+            return AuthorizerResult::Deny;
+        }
+        return AuthorizerResult::Allow;
+    });
+    EXPECT_NO_THROW({
+        BlobIO ro(db_, "main", "docs", "content", 1, BlobOpenMode::ReadOnly);
+        EXPECT_EQ(ro.size(), 256);
+    });
+    EXPECT_THROW(
+        BlobIO(db_, "main", "docs", "content", 1, BlobOpenMode::ReadWrite),
+        AuthError);
+
+    // 3. Exceptions thrown by persistent authorizer propagate cleanly.
+    struct AuthCallbackBoom : std::runtime_error {
+        using std::runtime_error::runtime_error;
+    };
+    db_.set_authorizer([](const AuthorizerRequest&) -> AuthorizerResult {
+        throw AuthCallbackBoom("persistent auth threw");
+    });
+    EXPECT_THROW(
+        BlobIO(db_, "main", "docs", "content", 1, BlobOpenMode::ReadOnly),
+        AuthCallbackBoom);
+
+    // 4. Clearing restores unrestricted BlobIO access.
+    db_.set_authorizer({});
+    EXPECT_NO_THROW({
+        BlobIO rw(db_, "main", "docs", "content", 1, BlobOpenMode::ReadWrite);
+        EXPECT_EQ(rw.size(), 256);
+    });
+}
+
 } // anonymous namespace
 } // namespace sqlitex

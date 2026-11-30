@@ -20,6 +20,7 @@ set(TEST_SOURCES
     test_policy.cpp
     test_bcvfs.cpp
     test_cpp23.cpp
+    test_subsystems.cpp
 )
 
 if(SQLITEX_HAS_SESSION)

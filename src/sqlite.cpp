@@ -1,3 +1,4 @@
+#include "sqlitex/database.h"
 #include "sqlitex/sqlite.h"
 #include "sqlitex/detail/blob.h"
 
@@ -207,6 +208,26 @@ void global_log_shim(void* /*ctx*/, int errcode, const char* msg) noexcept {
     }
 }
 
+std::mutex g_sqllog_mutex;
+SqlLogCallback g_sqllog_callback;
+
+void global_sqllog_shim(void* /*user_data*/, sqlite3* db, const char* msg,
+                        int event) noexcept {
+    SqlLogCallback cb;
+    {
+        std::lock_guard<std::mutex> lock(g_sqllog_mutex);
+        cb = g_sqllog_callback;
+    }
+    if (cb) {
+        try {
+            cb(db, msg ? std::string_view(msg) : std::string_view{},
+               static_cast<SqlLogEvent>(event));
+        } catch (...) {
+            // Never throw across the C boundary.
+        }
+    }
+}
+
 } // anonymous namespace
 
 void config_log(LogCallback callback) {
@@ -220,6 +241,33 @@ void config_log(LogCallback callback) {
         throw_on_error(rc, "sqlite3_config(LOG) clear failed");
         g_log_callback = nullptr;
     }
+}
+
+void config_sqllog(SqlLogCallback callback) {
+    std::lock_guard<std::mutex> lock(g_sqllog_mutex);
+    if (callback) {
+        int rc =
+            sqlite3_config(SQLITE_CONFIG_SQLLOG, &global_sqllog_shim, nullptr);
+        throw_on_error(rc, "sqlite3_config(SQLLOG) failed");
+        g_sqllog_callback = std::move(callback);
+    } else {
+        int rc = sqlite3_config(SQLITE_CONFIG_SQLLOG, nullptr, nullptr);
+        throw_on_error(rc, "sqlite3_config(SQLLOG) clear failed");
+        g_sqllog_callback = nullptr;
+    }
+}
+
+void config_win32_heapsize(uint32_t max_bytes) {
+    int rc = sqlite3_config(SQLITE_CONFIG_WIN32_HEAPSIZE, max_bytes);
+    throw_on_error(rc, "sqlite3_config(WIN32_HEAPSIZE) failed");
+}
+
+void os_init() {
+    throw_on_error(sqlite3_os_init(), "sqlite3_os_init failed");
+}
+
+void os_end() {
+    throw_on_error(sqlite3_os_end(), "sqlite3_os_end failed");
 }
 
 // ============================================================================
@@ -271,6 +319,132 @@ bool complete(std::string_view sql) {
 int64_t incomplete(std::string_view sql) {
     std::string s(sql);
     return sqlite3_incomplete(s.c_str());
+}
+
+IncompleteStatus incomplete_status(std::string_view sql) {
+    return IncompleteStatus{incomplete(sql)};
+}
+
+// ============================================================================
+// String Matching, PRNG, Sleep & Platform Helpers
+// ============================================================================
+
+int stricmp(std::string_view a, std::string_view b) noexcept {
+    std::string sa(a);
+    std::string sb(b);
+    return sqlite3_stricmp(sa.c_str(), sb.c_str());
+}
+
+int strnicmp(std::string_view a, std::string_view b, int max_bytes) noexcept {
+    std::string sa(a);
+    std::string sb(b);
+    return sqlite3_strnicmp(sa.c_str(), sb.c_str(), max_bytes);
+}
+
+bool strglob(std::string_view glob, std::string_view str) noexcept {
+    std::string sg(glob);
+    std::string ss(str);
+    return sqlite3_strglob(sg.c_str(), ss.c_str()) == 0;
+}
+
+bool strlike(std::string_view pattern, std::string_view str,
+             char escape) noexcept {
+    std::string sp(pattern);
+    std::string ss(str);
+    return sqlite3_strlike(sp.c_str(), ss.c_str(),
+                           static_cast<unsigned int>(
+                               static_cast<unsigned char>(escape))) == 0;
+}
+
+void randomness(std::span<std::byte> out) noexcept {
+    if (!out.empty()) {
+        sqlite3_randomness(static_cast<int>(out.size()), out.data());
+    }
+}
+
+std::vector<std::byte> random_bytes(std::size_t count) {
+    std::vector<std::byte> out(count);
+    randomness(out);
+    return out;
+}
+
+int sleep(std::chrono::milliseconds duration) noexcept {
+    auto ms = duration.count();
+    if (ms <= 0) {
+        return sqlite3_sleep(0);
+    }
+    return sqlite3_sleep(static_cast<int>(ms));
+}
+
+void win32_set_directory(Win32DirectoryType type, std::string_view path) {
+#ifdef _WIN32
+    std::string p(path);
+    int rc = sqlite3_win32_set_directory8(static_cast<unsigned long>(type),
+                                          path.empty() ? nullptr : p.c_str());
+    throw_on_error(rc, "sqlite3_win32_set_directory8 failed");
+#else
+    (void)type;
+    (void)path;
+    throw Error(ErrorCode::Error,
+                "sqlite3_win32_set_directory8 is only supported on Windows");
+#endif
+}
+
+// ============================================================================
+// Test Control (`sqlite3_test_control`)
+// ============================================================================
+
+int test_control_byteorder() noexcept {
+    return sqlite3_test_control(SQLITE_TESTCTRL_BYTEORDER);
+}
+
+bool test_control_isinit() noexcept {
+    return sqlite3_test_control(SQLITE_TESTCTRL_ISINIT) == SQLITE_OK;
+}
+
+void test_control_never_corrupt(bool enable) {
+    int rc =
+        sqlite3_test_control(SQLITE_TESTCTRL_NEVER_CORRUPT, enable ? 1 : 0);
+    throw_on_error(rc, "sqlite3_test_control(NEVER_CORRUPT) failed");
+}
+
+unsigned int test_control_pending_byte(unsigned int new_offset) noexcept {
+    return static_cast<unsigned int>(
+        sqlite3_test_control(SQLITE_TESTCTRL_PENDING_BYTE, new_offset));
+}
+
+void test_control_optimizations(Database& db, uint32_t mask) {
+    int rc = sqlite3_test_control(SQLITE_TESTCTRL_OPTIMIZATIONS, db.handle(),
+                                  static_cast<unsigned int>(mask));
+    throw_on_error(rc, "sqlite3_test_control(OPTIMIZATIONS) failed");
+}
+
+uint32_t test_control_get_optimizations(Database& db) {
+    int mask = 0;
+    int rc = sqlite3_test_control(SQLITE_TESTCTRL_GETOPT, db.handle(), &mask);
+    throw_on_error(rc, "sqlite3_test_control(GETOPT) failed");
+    return static_cast<uint32_t>(mask);
+}
+
+void test_control_prng_save() noexcept {
+    sqlite3_test_control(SQLITE_TESTCTRL_PRNG_SAVE);
+}
+
+void test_control_prng_restore() noexcept {
+    sqlite3_test_control(SQLITE_TESTCTRL_PRNG_RESTORE);
+}
+
+void test_control_prng_seed(int seed, Database* db) noexcept {
+    sqlite3_test_control(SQLITE_TESTCTRL_PRNG_SEED, seed,
+                         db ? db->handle() : nullptr);
+}
+
+void test_control_imposter(Database& db, std::string_view schema, int mode,
+                           int root_page) {
+    std::string s(schema);
+    int rc = sqlite3_test_control(SQLITE_TESTCTRL_IMPOSTER, db.handle(),
+                                  s.c_str(), mode, root_page);
+    throw_on_error(rc, "sqlite3_test_control(IMPOSTER) failed");
 }
 
 int keyword_count() noexcept {

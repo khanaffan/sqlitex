@@ -5,6 +5,7 @@
 #include "sqlitex/concepts.h"
 #include "sqlitex/detail/sqlite3_fwd.h"
 #include "sqlitex/error.h"
+#include "sqlitex/str.h"
 #include "sqlitex/flags.h"
 #include "sqlitex/value.h"
 
@@ -119,6 +120,9 @@ class SQLITEX_EXPORT FunctionContext {
     void set_error_code(ErrorCode code) noexcept {
         set_error_code(static_cast<int>(code));
     }
+    void set_error_code(ExtendedErrorCode code) noexcept {
+        set_error_code(static_cast<int>(code));
+    }
     void set_error_code(int code) noexcept;
 
     /// Report out-of-memory error (sqlite3_result_error_nomem).
@@ -143,13 +147,21 @@ class SQLITEX_EXPORT FunctionContext {
         set_result_static(to_const_bytes(blob));
     }
 
-    /// Set a 64-bit sized BLOB or text result with optional custom destructor.
-    /// If destructor is nullptr, SQLite makes a transient copy.
+    /// Set a 64-bit sized BLOB or text result with explicit copy mode
+    /// (Transient copies; Static avoids copying when caller guarantees
+    /// lifetime). For the raw destructor overloads, `nullptr` defaults to
+    /// SQLITE_TRANSIENT (copying) to prevent accidental dangling references;
+    /// use CopyMode::Static for static borrowing. For set_result_text64,
+    /// `encoding` must be Utf8, Utf16, Utf16Le, or Utf16Be.
     void set_result_blob64(std::span<const std::byte> blob,
-                           void (*destructor)(void*) = nullptr);
+                           CopyMode mode = CopyMode::Transient);
+    void set_result_blob64(std::span<const std::byte> blob,
+                           void (*destructor)(void*));
     void set_result_text64(std::string_view text,
-                           unsigned char encoding = SQLITE_UTF8,
-                           void (*destructor)(void*) = nullptr);
+                           TextEncoding encoding = TextEncoding::Utf8,
+                           CopyMode mode = CopyMode::Transient);
+    void set_result_text64(std::string_view text, TextEncoding encoding,
+                           void (*destructor)(void*));
 
     /// Set an opaque pointer result (sqlite3_result_pointer).
     /// `type_name` must be a static string literal.
@@ -168,6 +180,12 @@ class SQLITEX_EXPORT FunctionContext {
     /// (sqlite3_result_value).
     void set_result_value(const ValueRef& val) noexcept;
     void set_result_value(const ProtectedValue& val) noexcept;
+
+    /// Set the result from a dynamic `SqliteStr` (`sqlite3_result_str`).
+    /// Propagates any `NOMEM`/`TOOBIG` error accumulated on `str`.
+    void set_result_str(SqliteStr& str,
+                        StrResultMode mode = StrResultMode::Transfer) noexcept;
+    void set_result_str(SqliteStr&& str) noexcept;
 
     /// Report that the function result is a sub-type.
     /// https://sqlite.org/c3ref/result_subtype.html
@@ -231,13 +249,20 @@ using RawScalarFunction =
 // ============================================================================
 
 /// Base class for aggregate SQL functions.
-/// Override step() and final(). One instance is created per GROUP BY group.
+/// Override step() (or step_raw() for non-owning ValueRef access including
+/// subtypes and pointers) and final(). One instance is created per GROUP BY
+/// group.
 class SQLITEX_EXPORT AggregateFunction {
     public:
     virtual ~AggregateFunction() = default;
 
-    /// Process a single row in the group.
-    virtual void step(FunctionContext& ctx, std::span<const Value> args) = 0;
+    /// Process a single row in the group with copied Value arguments.
+    virtual void step(FunctionContext& ctx, std::span<const Value> args);
+
+    /// Raw overload receiving non-owning ValueRef arguments (supports subtype,
+    /// pointer-passing, zero-copy reads). Default converts args to Value and
+    /// delegates to step().
+    virtual void step_raw(FunctionContext& ctx, std::span<const ValueRef> args);
 
     /// Produce the final result for the group.
     virtual void final(FunctionContext& ctx) = 0;
@@ -248,7 +273,8 @@ class SQLITEX_EXPORT AggregateFunction {
 // ============================================================================
 
 /// Base class for window SQL functions.
-/// Extends AggregateFunction with value() and inverse() for window frames.
+/// Extends AggregateFunction with value() and inverse()/inverse_raw() for
+/// window frames.
 class SQLITEX_EXPORT WindowFunction : public AggregateFunction {
     public:
     /// Default final() calls value(). Override if cleanup is needed.
@@ -258,7 +284,12 @@ class SQLITEX_EXPORT WindowFunction : public AggregateFunction {
     virtual void value(FunctionContext& ctx) = 0;
 
     /// Remove a row from the aggregate (for sliding window frames).
-    virtual void inverse(FunctionContext& ctx, std::span<const Value> args) = 0;
+    virtual void inverse(FunctionContext& ctx, std::span<const Value> args);
+
+    /// Raw overload for inverse() receiving non-owning ValueRef arguments.
+    /// Default converts args to Value and delegates to inverse().
+    virtual void inverse_raw(FunctionContext& ctx,
+                             std::span<const ValueRef> args);
 };
 
 // ============================================================================

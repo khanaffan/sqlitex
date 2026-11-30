@@ -98,6 +98,13 @@ Error::Error(ErrorCode ec, std::string msg)
       ec_(ec) {
 }
 
+Error::Error(ExtendedErrorCode ec, std::string msg)
+    : std::runtime_error(std::move(msg)),
+      code_(static_cast<int>(ec) & 0xFF),
+      extended_code_(static_cast<int>(ec)),
+      ec_(map_error_code(static_cast<int>(ec))) {
+}
+
 // ============================================================================
 // Factory for throwing the correct subclass
 // ============================================================================
@@ -183,7 +190,21 @@ template <typename ExceptionType>
 } // anonymous namespace
 
 Error make_sqlite_error(int rc, sqlite3* db) {
-    const char* msg = (db != nullptr) ? sqlite3_errmsg(db) : "unknown error";
+    const char* msg = nullptr;
+    if (db != nullptr) {
+        if ((rc & ~0xFF) == 0) {
+            int const ext = sqlite3_extended_errcode(db);
+            if ((ext & 0xFF) == (rc & 0xFF)) {
+                rc = ext;
+            }
+        }
+        if ((sqlite3_errcode(db) & 0xFF) == (rc & 0xFF)) {
+            msg = sqlite3_errmsg(db);
+        }
+    }
+    if (msg == nullptr) {
+        msg = sqlite3_errstr(rc);
+    }
     if (msg == nullptr) {
         msg = "unknown error";
     }
@@ -196,7 +217,21 @@ Error make_sqlite_error(int rc, std::string_view message) {
 }
 
 void throw_sqlite_error(int rc, sqlite3* db) {
-    const char* msg = (db != nullptr) ? sqlite3_errmsg(db) : "unknown error";
+    const char* msg = nullptr;
+    if (db != nullptr) {
+        if ((rc & ~0xFF) == 0) {
+            int const ext = sqlite3_extended_errcode(db);
+            if ((ext & 0xFF) == (rc & 0xFF)) {
+                rc = ext;
+            }
+        }
+        if ((sqlite3_errcode(db) & 0xFF) == (rc & 0xFF)) {
+            msg = sqlite3_errmsg(db);
+        }
+    }
+    if (msg == nullptr) {
+        msg = sqlite3_errstr(rc);
+    }
     if (msg == nullptr) {
         msg = "unknown error";
     }

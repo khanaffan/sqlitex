@@ -26,6 +26,31 @@ enum class ChangeOperation : int {
 };
 
 // ============================================================================
+// TextEncoding — SQLite text encodings (collations, bind_text64, result_text64)
+// ============================================================================
+
+enum class TextEncoding : int {
+    Utf8 = SQLITE_UTF8,
+    Utf16Le = SQLITE_UTF16LE,
+    Utf16Be = SQLITE_UTF16BE,
+    Utf16 = SQLITE_UTF16,
+    Utf16Aligned = SQLITE_UTF16_ALIGNED,
+    Utf8Zt = SQLITE_UTF8_ZT,
+};
+
+// ============================================================================
+// CopyMode — lifetime semantics for blob/text binding and SQL function results
+// ============================================================================
+
+enum class CopyMode : int {
+    /// SQLite copies the buffer immediately (SQLITE_TRANSIENT).
+    Transient = 0,
+    /// Caller guarantees the buffer stays valid for the lifetime of the
+    /// binding / result (SQLITE_STATIC).
+    Static = 1,
+};
+
+// ============================================================================
 // Value — a variant representing any SQLite value
 // ============================================================================
 
@@ -218,7 +243,7 @@ class SQLITEX_EXPORT ValueRef {
     [[nodiscard]] Value::Type numeric_type() const noexcept;
 
     /// Text encoding constant (SQLITE_UTF8, etc.).
-    [[nodiscard]] int encoding() const noexcept;
+    [[nodiscard]] TextEncoding encoding() const noexcept;
 
     /// Subtype attached via sqlite3_result_subtype().
     [[nodiscard]] unsigned int subtype() const noexcept;

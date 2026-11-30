@@ -262,6 +262,13 @@ struct PolicyAccess {
     static sqlite3* top_handle(const ScopedPolicy& p) noexcept {
         return p.db_->handle();
     }
+    static int restore_persistent_authorizer(Database& db) noexcept {
+        return db.restore_persistent_authorizer();
+    }
+    static const AuthorizerCallback* persistent_authorizer(
+        const Database& db) noexcept {
+        return db.persistent_authorizer();
+    }
 
     /// Built-ins, then callbacks.  First Deny wins, otherwise any Ignore.
     static Result evaluate(const ScopedPolicy& p, const AuthorizerRequest& r) {
@@ -377,24 +384,52 @@ void AuthSink::check(int rc, const char* message) {
 void check_blob_access(Database& db, std::string_view schema,
                        std::string_view table, std::string_view column,
                        bool writable) {
-    ScopedPolicy* p = PolicyAccess::top(db);
-    if (p == nullptr) {
+    if (ScopedPolicy* p = PolicyAccess::top(db); p != nullptr) {
+        auto check_one = [&](Action action) {
+            AuthorizerRequest r{action, table, column, schema, std::nullopt};
+            if (PolicyAccess::evaluate(*p, r) != Result::Allow) {
+                throw AuthError(
+                    SQLITE_AUTH,
+                    "blob " + std::string(writable ? "write" : "read") +
+                        " access to " + std::string(table) + "." +
+                        std::string(column) +
+                        " is prohibited by policy [denied by policy: " +
+                        describe(r) + "]");
+            }
+        };
+        check_one(Action::Read);
+        if (writable) {
+            check_one(Action::Update);
+        }
         return;
     }
-    auto check_one = [&](Action action) {
-        AuthorizerRequest r{action, table, column, schema, std::nullopt};
-        if (PolicyAccess::evaluate(*p, r) != Result::Allow) {
+
+    if (const AuthorizerCallback* auth =
+            PolicyAccess::persistent_authorizer(db);
+        auth != nullptr && *auth) {
+        auto check_one = [&](Action action) {
+            AuthorizerRequest r{action, table, column, schema, std::nullopt};
+            Result const res = (*auth)(r);
+            if (res == Result::Allow) {
+                return;
+            }
+            if (res != Result::Deny && res != Result::Ignore) {
+                misuse(
+                    "authorizer callback returned an invalid "
+                    "AuthorizerResult (" +
+                    std::to_string(static_cast<int>(res)) + ")");
+            }
             throw AuthError(SQLITE_AUTH,
                             "blob " + std::string(writable ? "write" : "read") +
                                 " access to " + std::string(table) + "." +
                                 std::string(column) +
-                                " is prohibited by policy [denied by policy: " +
+                                " is prohibited by authorizer [denied: " +
                                 describe(r) + "]");
+        };
+        check_one(Action::Read);
+        if (writable) {
+            check_one(Action::Update);
         }
-    };
-    check_one(Action::Read);
-    if (writable) {
-        check_one(Action::Update);
     }
 }
 
@@ -476,7 +511,7 @@ ScopedPolicy::~ScopedPolicy() {
     detail::PolicyAccess::set_top(*db_, prev_);
     int rc = prev_ != nullptr
                  ? sqlite3_set_authorizer(h, authorizer_shim, prev_)
-                 : sqlite3_set_authorizer(h, nullptr, nullptr);
+                 : detail::PolicyAccess::restore_persistent_authorizer(*db_);
     if (rc != SQLITE_OK) {
         std::terminate();
     }

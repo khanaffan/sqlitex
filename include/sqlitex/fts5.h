@@ -161,6 +161,36 @@ using Fts5AuxFunction = std::function<void(const Fts5ExtensionContext& fts5,
                                            std::span<const ValueRef> args)>;
 
 // ============================================================================
+// Fts5TokenizerInstance — RAII handle for an instantiated FTS5 tokenizer
+// ============================================================================
+
+class SQLITEX_EXPORT Fts5TokenizerInstance {
+    public:
+    Fts5TokenizerInstance() noexcept = default;
+    ~Fts5TokenizerInstance();
+
+    Fts5TokenizerInstance(Fts5TokenizerInstance&& other) noexcept;
+    Fts5TokenizerInstance& operator=(Fts5TokenizerInstance&& other) noexcept;
+    Fts5TokenizerInstance(const Fts5TokenizerInstance&) = delete;
+    Fts5TokenizerInstance& operator=(const Fts5TokenizerInstance&) = delete;
+
+    [[nodiscard]] explicit operator bool() const noexcept;
+
+    /// Tokenize text using this instantiated tokenizer.
+    void tokenize(Fts5TokenizeFlags flags, std::string_view text,
+                  const Fts5TokenEmit& on_token,
+                  std::string_view locale = {}) const;
+
+    private:
+    friend class Fts5Api;
+
+    struct Impl;
+    explicit Fts5TokenizerInstance(std::shared_ptr<Impl> impl) noexcept;
+
+    std::shared_ptr<Impl> impl_;
+};
+
+// ============================================================================
 // Fts5Api — non-owning wrapper for fts5_api* (bound to a Database)
 // ============================================================================
 
@@ -170,9 +200,7 @@ class SQLITEX_EXPORT Fts5Api {
     /// Throws Error if FTS5 is unavailable.
     [[nodiscard]] static Fts5Api from_database(Database& db);
 
-    [[nodiscard]] explicit operator bool() const noexcept {
-        return api_ != nullptr;
-    }
+    [[nodiscard]] explicit operator bool() const noexcept;
 
     [[nodiscard]] int version() const noexcept;
 
@@ -181,6 +209,19 @@ class SQLITEX_EXPORT Fts5Api {
 
     /// Check whether a tokenizer with the given name is registered.
     [[nodiscard]] bool has_tokenizer(std::string_view name) const;
+
+    /// Look up and instantiate a registered FTS5 tokenizer (v2 or v1) for
+    /// repeated reuse (e.g. inside a wrapper tokenizer).
+    [[nodiscard]] Fts5TokenizerInstance find_tokenizer(
+        std::string_view tokenizer_name,
+        std::span<const std::string_view> args = {}) const;
+
+    [[nodiscard]] Fts5TokenizerInstance find_tokenizer(
+        std::string_view tokenizer_name,
+        std::initializer_list<std::string_view> args) const {
+        return find_tokenizer(tokenizer_name, std::span<const std::string_view>(
+                                                  args.begin(), args.size()));
+    }
 
     /// Invoke a registered tokenizer by name on input text (uses
     /// xFindTokenizer_v2 when available, falling back to xFindTokenizer).
@@ -204,15 +245,17 @@ class SQLITEX_EXPORT Fts5Api {
     /// Register a custom FTS5 auxiliary function.
     void create_function(std::string_view name, Fts5AuxFunction fn);
 
-    [[nodiscard]] fts5_api* handle() const noexcept {
-        return api_;
-    }
+    [[nodiscard]] fts5_api* handle() const noexcept;
 
     private:
-    explicit Fts5Api(fts5_api* api) noexcept : api_(api) {
+    Fts5Api(fts5_api* api, std::shared_ptr<void> db_lifetime) noexcept
+        : api_(api), db_lifetime_(std::move(db_lifetime)) {
     }
 
+    void ensure_open() const;
+
     fts5_api* api_ = nullptr;
+    std::shared_ptr<void> db_lifetime_{};
 };
 
 } // namespace sqlitex

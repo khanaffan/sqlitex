@@ -4,6 +4,7 @@
 
 #include "sqlitex/concepts.h"
 #include "sqlitex/detail/sqlite3_fwd.h"
+#include "sqlitex/error.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +34,12 @@ class SQLITEX_EXPORT BlobIO {
     BlobIO(Database& db, std::string_view db_name, std::string_view table,
            std::string_view column, int64_t rowid,
            BlobOpenMode mode = BlobOpenMode::ReadOnly);
+
+    /// Non-throwing factory to open a blob for incremental I/O.
+    [[nodiscard]] static Expected<BlobIO> try_open(
+        Database& db, std::string_view db_name, std::string_view table,
+        std::string_view column, int64_t rowid,
+        BlobOpenMode mode = BlobOpenMode::ReadOnly);
 
     ~BlobIO();
 
@@ -83,6 +90,13 @@ class SQLITEX_EXPORT BlobIO {
     /// Reopen the blob handle on a different row of the same table/column.
     void reopen(int64_t rowid);
 
+    /// Explicitly close the blob handle and throw if sqlite3_blob_close()
+    /// returns an error (e.g. SQLITE_ABORT after an aborted transaction).
+    void close();
+
+    /// Non-throwing explicit close.
+    [[nodiscard]] Expected<void> try_close();
+
     // === Convenience ===
 
     /// Read the entire blob contents into a byte vector.
@@ -105,6 +119,9 @@ class SQLITEX_EXPORT BlobIO {
     void write_all(std::string_view text);
 
     private:
+    BlobIO(sqlite3_blob* blob, Database* db) noexcept : blob_(blob), db_(db) {
+    }
+
     sqlite3_blob* blob_ = nullptr;
     Database* db_ = nullptr;
 };

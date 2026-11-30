@@ -107,6 +107,34 @@ void FunctionContext::set_result_static(
                         SQLITE_STATIC);
 }
 
+namespace {
+
+void validate_result_text64_encoding(TextEncoding encoding) {
+    switch (encoding) {
+    case TextEncoding::Utf8:
+    case TextEncoding::Utf16:
+    case TextEncoding::Utf16Le:
+    case TextEncoding::Utf16Be:
+        return;
+    case TextEncoding::Utf16Aligned:
+    case TextEncoding::Utf8Zt:
+    default:
+        throw MisuseError(
+            ErrorCode::Misuse,
+            "FunctionContext::set_result_text64(): encoding must be Utf8, "
+            "Utf16, Utf16Le, or Utf16Be");
+    }
+}
+
+} // anonymous namespace
+
+void FunctionContext::set_result_blob64(std::span<const std::byte> blob,
+                                        CopyMode mode) {
+    sqlite3_result_blob64(
+        ctx_, blob.data(), static_cast<sqlite3_uint64>(blob.size()),
+        mode == CopyMode::Static ? SQLITE_STATIC : SQLITE_TRANSIENT);
+}
+
 void FunctionContext::set_result_blob64(std::span<const std::byte> blob,
                                         void (*destructor)(void*)) {
     sqlite3_result_blob64(ctx_, blob.data(),
@@ -115,11 +143,22 @@ void FunctionContext::set_result_blob64(std::span<const std::byte> blob,
 }
 
 void FunctionContext::set_result_text64(std::string_view text,
-                                        unsigned char encoding,
+                                        TextEncoding encoding, CopyMode mode) {
+    validate_result_text64_encoding(encoding);
+    sqlite3_result_text64(
+        ctx_, text.data(), static_cast<sqlite3_uint64>(text.size()),
+        mode == CopyMode::Static ? SQLITE_STATIC : SQLITE_TRANSIENT,
+        static_cast<unsigned char>(encoding));
+}
+
+void FunctionContext::set_result_text64(std::string_view text,
+                                        TextEncoding encoding,
                                         void (*destructor)(void*)) {
+    validate_result_text64_encoding(encoding);
     sqlite3_result_text64(ctx_, text.data(),
                           static_cast<sqlite3_uint64>(text.size()),
-                          destructor ? destructor : SQLITE_TRANSIENT, encoding);
+                          destructor ? destructor : SQLITE_TRANSIENT,
+                          static_cast<unsigned char>(encoding));
 }
 
 void FunctionContext::set_result_pointer(void* ptr, const char* type_name,
@@ -133,6 +172,19 @@ void FunctionContext::set_result_value(const ValueRef& val) noexcept {
 
 void FunctionContext::set_result_value(const ProtectedValue& val) noexcept {
     sqlite3_result_value(ctx_, val.handle());
+}
+
+void FunctionContext::set_result_str(SqliteStr& str,
+                                     StrResultMode mode) noexcept {
+    if (mode == StrResultMode::Finish) {
+        sqlite3_result_str(ctx_, str.release(), SQLITE_FINISH);
+    } else {
+        sqlite3_result_str(ctx_, str.handle(), static_cast<int>(mode));
+    }
+}
+
+void FunctionContext::set_result_str(SqliteStr&& str) noexcept {
+    sqlite3_result_str(ctx_, str.release(), SQLITE_FINISH);
 }
 
 void FunctionContext::set_subtype(unsigned int subtype) {
@@ -189,8 +241,9 @@ Value::Type ValueRef::numeric_type() const noexcept {
                 : Value::Type::Null;
 }
 
-int ValueRef::encoding() const noexcept {
-    return val_ ? sqlite3_value_encoding(val_) : SQLITE_UTF8;
+TextEncoding ValueRef::encoding() const noexcept {
+    return val_ ? static_cast<TextEncoding>(sqlite3_value_encoding(val_))
+                : TextEncoding::Utf8;
 }
 
 unsigned int ValueRef::subtype() const noexcept {
@@ -337,11 +390,39 @@ Value Value::from_sqlite3_value(sqlite3_value* val) {
 }
 
 // ============================================================================
-// WindowFunction default final() — delegates to value()
+// AggregateFunction & WindowFunction defaults
 // ============================================================================
+
+void AggregateFunction::step(FunctionContext& /*ctx*/,
+                             std::span<const Value> /*args*/) {
+}
+
+void AggregateFunction::step_raw(FunctionContext& ctx,
+                                 std::span<const ValueRef> args) {
+    std::vector<Value> owned;
+    owned.reserve(args.size());
+    for (const auto& arg : args) {
+        owned.push_back(arg.to_value());
+    }
+    step(ctx, std::span<const Value>(owned));
+}
 
 void WindowFunction::final(FunctionContext& ctx) {
     value(ctx);
+}
+
+void WindowFunction::inverse(FunctionContext& /*ctx*/,
+                             std::span<const Value> /*args*/) {
+}
+
+void WindowFunction::inverse_raw(FunctionContext& ctx,
+                                 std::span<const ValueRef> args) {
+    std::vector<Value> owned;
+    owned.reserve(args.size());
+    for (const auto& arg : args) {
+        owned.push_back(arg.to_value());
+    }
+    inverse(ctx, std::span<const Value>(owned));
 }
 
 // ============================================================================

@@ -51,8 +51,11 @@ class SQLITEX_EXPORT RTreeQueryInfo {
     [[nodiscard]] double parent_score() const noexcept;
     [[nodiscard]] RTreeWithin parent_within() const noexcept;
     [[nodiscard]] unsigned int queue_count(int level) const noexcept;
+    [[nodiscard]] std::span<const unsigned int> queue_counts() const noexcept;
 
+    [[nodiscard]] RTreeWithin within() const noexcept;
     void set_within(RTreeWithin within) noexcept;
+    [[nodiscard]] double score() const noexcept;
     void set_score(double score) noexcept;
 
     [[nodiscard]] void* user_data() const noexcept;
@@ -77,6 +80,41 @@ class SQLITEX_EXPORT RTreeQueryInfo {
 };
 
 // ============================================================================
+// RTreeGeometry — non-owning wrapper for sqlite3_rtree_geometry* (1st-gen)
+// ============================================================================
+
+class SQLITEX_EXPORT RTreeGeometry {
+    public:
+    explicit RTreeGeometry(sqlite3_rtree_geometry* geom) noexcept
+        : geom_(geom) {
+    }
+
+    [[nodiscard]] int param_count() const noexcept;
+    [[nodiscard]] double param(int i) const noexcept;
+    [[nodiscard]] std::span<const double> params() const noexcept;
+
+    [[nodiscard]] void* user_data() const noexcept;
+    void set_user_data(void* data, void (*deleter)(void*) = nullptr) noexcept;
+
+    template <typename T>
+    void set_user_data(std::unique_ptr<T> data) noexcept {
+        set_user_data(data.release(), &detail::delete_typed<T>);
+    }
+
+    template <typename T>
+    [[nodiscard]] T* user_data_as() const noexcept {
+        return static_cast<T*>(user_data());
+    }
+
+    [[nodiscard]] sqlite3_rtree_geometry* handle() noexcept {
+        return geom_;
+    }
+
+    private:
+    sqlite3_rtree_geometry* geom_;
+};
+
+// ============================================================================
 // Callback types & registration functions
 // ============================================================================
 
@@ -86,6 +124,10 @@ class SQLITEX_EXPORT RTreeQueryInfo {
 using RTreeGeometryCallback = std::function<bool(
     std::span<const double> params, std::span<const double> coords)>;
 
+/// 1st-generation R-Tree geometry callback with per-query `pUser` state access.
+using RTreeGeometryStateCallback =
+    std::function<bool(RTreeGeometry& geom, std::span<const double> coords)>;
+
 /// 2nd-generation R-Tree scored query callback (sqlite3_rtree_query_callback).
 /// Populate info.set_within(...) and optionally info.set_score(...).
 using RTreeQueryCallback = std::function<void(RTreeQueryInfo&)>;
@@ -94,6 +136,11 @@ using RTreeQueryCallback = std::function<void(RTreeQueryInfo&)>;
 /// The callback lifetime is bound to the Database connection.
 SQLITEX_EXPORT void register_rtree_geometry_callback(
     Database& db, std::string_view name, RTreeGeometryCallback callback);
+
+/// Register a stateful 1st-generation R-Tree geometry callback on a database
+/// (exposes RTreeGeometry::user_data / set_user_data).
+SQLITEX_EXPORT void register_rtree_geometry_callback(
+    Database& db, std::string_view name, RTreeGeometryStateCallback callback);
 
 /// Register a 2nd-generation R-Tree query callback on a database.
 /// The callback lifetime is bound to the Database connection.

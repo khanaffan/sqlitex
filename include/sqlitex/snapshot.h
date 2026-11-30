@@ -50,6 +50,10 @@ class SQLITEX_EXPORT Snapshot {
     /// Start a read transaction on `db` at this historical snapshot.
     void open(Database& db, std::string_view schema = "main") const;
 
+    /// Non-throwing variant of open().
+    [[nodiscard]] Expected<void> try_open(
+        Database& db, std::string_view schema = "main") const;
+
     /// Recover snapshots from a WAL file (sqlite3_snapshot_recover).
     static void recover(Database& db, std::string_view schema = "main");
 

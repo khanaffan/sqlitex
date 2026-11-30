@@ -29,10 +29,19 @@ struct sqlite3_value;
 struct sqlite3_blob;
 struct sqlite3_context;
 struct sqlite3_index_info;
+struct sqlite3_vtab;
 struct sqlite3_backup;
 struct sqlite3_snapshot;
 struct sqlite3_vfs;
 struct sqlite3_file;
+struct sqlite3_io_methods;
+struct sqlite3_str;
+struct sqlite3_mutex;
+struct sqlite3_mem_methods;
+struct sqlite3_mutex_methods;
+struct sqlite3_pcache;
+struct sqlite3_pcache_page;
+struct sqlite3_pcache_methods2;
 struct sqlite3_rtree_geometry;
 struct sqlite3_rtree_query_info;
 struct Fts5Context;
@@ -40,8 +49,9 @@ struct Fts5Tokenizer;
 struct Fts5ExtensionApi;
 struct fts5_api;
 
-// Filename typedef matching <sqlite3.h>
+// Filename and VFS syscall typedefs matching <sqlite3.h>
 typedef const char* sqlite3_filename;
+typedef void (*sqlite3_syscall_ptr)(void);
 
 // ----------------------------------------------------------------------------
 // 64-bit integer typedefs
@@ -191,7 +201,7 @@ void sqlite3_free(void*);
 #define SQLITE_DONE 101
 #endif
 
-// Flags for the database open call
+// Flags for the database open call & VFS xOpen
 #ifndef SQLITE_OPEN_READONLY
 #define SQLITE_OPEN_READONLY 0x00000001
 #endif
@@ -201,11 +211,41 @@ void sqlite3_free(void*);
 #ifndef SQLITE_OPEN_CREATE
 #define SQLITE_OPEN_CREATE 0x00000004
 #endif
+#ifndef SQLITE_OPEN_DELETEONCLOSE
+#define SQLITE_OPEN_DELETEONCLOSE 0x00000008
+#endif
+#ifndef SQLITE_OPEN_EXCLUSIVE
+#define SQLITE_OPEN_EXCLUSIVE 0x00000010
+#endif
+#ifndef SQLITE_OPEN_AUTOPROXY
+#define SQLITE_OPEN_AUTOPROXY 0x00000020
+#endif
 #ifndef SQLITE_OPEN_URI
 #define SQLITE_OPEN_URI 0x00000040
 #endif
 #ifndef SQLITE_OPEN_MEMORY
 #define SQLITE_OPEN_MEMORY 0x00000080
+#endif
+#ifndef SQLITE_OPEN_MAIN_DB
+#define SQLITE_OPEN_MAIN_DB 0x00000100
+#endif
+#ifndef SQLITE_OPEN_TEMP_DB
+#define SQLITE_OPEN_TEMP_DB 0x00000200
+#endif
+#ifndef SQLITE_OPEN_TRANSIENT_DB
+#define SQLITE_OPEN_TRANSIENT_DB 0x00000400
+#endif
+#ifndef SQLITE_OPEN_MAIN_JOURNAL
+#define SQLITE_OPEN_MAIN_JOURNAL 0x00000800
+#endif
+#ifndef SQLITE_OPEN_TEMP_JOURNAL
+#define SQLITE_OPEN_TEMP_JOURNAL 0x00001000
+#endif
+#ifndef SQLITE_OPEN_SUBJOURNAL
+#define SQLITE_OPEN_SUBJOURNAL 0x00002000
+#endif
+#ifndef SQLITE_OPEN_SUPER_JOURNAL
+#define SQLITE_OPEN_SUPER_JOURNAL 0x00004000
 #endif
 #ifndef SQLITE_OPEN_NOMUTEX
 #define SQLITE_OPEN_NOMUTEX 0x00008000
@@ -218,6 +258,9 @@ void sqlite3_free(void*);
 #endif
 #ifndef SQLITE_OPEN_PRIVATECACHE
 #define SQLITE_OPEN_PRIVATECACHE 0x00040000
+#endif
+#ifndef SQLITE_OPEN_WAL
+#define SQLITE_OPEN_WAL 0x00080000
 #endif
 #ifndef SQLITE_OPEN_NOFOLLOW
 #define SQLITE_OPEN_NOFOLLOW 0x01000000
@@ -259,9 +302,6 @@ void sqlite3_free(void*);
 #endif
 #ifndef SQLITE_RESULT_SUBTYPE
 #define SQLITE_RESULT_SUBTYPE 0x001000000
-#endif
-#ifndef SQLITE_SELFORDER1
-#define SQLITE_SELFORDER1 0x002000000
 #endif
 #ifndef SQLITE_SELFORDER1
 #define SQLITE_SELFORDER1 0x002000000
@@ -864,4 +904,265 @@ void sqlite3_free(void*);
 #endif
 #ifndef SQLITE_INDEX_CONSTRAINT_FUNCTION
 #define SQLITE_INDEX_CONSTRAINT_FUNCTION 150
+#endif
+
+// Device characteristics (VFS xDeviceCharacteristics)
+#ifndef SQLITE_IOCAP_ATOMIC
+#define SQLITE_IOCAP_ATOMIC 0x00000001
+#endif
+#ifndef SQLITE_IOCAP_ATOMIC512
+#define SQLITE_IOCAP_ATOMIC512 0x00000002
+#endif
+#ifndef SQLITE_IOCAP_ATOMIC1K
+#define SQLITE_IOCAP_ATOMIC1K 0x00000004
+#endif
+#ifndef SQLITE_IOCAP_ATOMIC2K
+#define SQLITE_IOCAP_ATOMIC2K 0x00000008
+#endif
+#ifndef SQLITE_IOCAP_ATOMIC4K
+#define SQLITE_IOCAP_ATOMIC4K 0x00000010
+#endif
+#ifndef SQLITE_IOCAP_ATOMIC8K
+#define SQLITE_IOCAP_ATOMIC8K 0x00000020
+#endif
+#ifndef SQLITE_IOCAP_ATOMIC16K
+#define SQLITE_IOCAP_ATOMIC16K 0x00000040
+#endif
+#ifndef SQLITE_IOCAP_ATOMIC32K
+#define SQLITE_IOCAP_ATOMIC32K 0x00000080
+#endif
+#ifndef SQLITE_IOCAP_ATOMIC64K
+#define SQLITE_IOCAP_ATOMIC64K 0x00000100
+#endif
+#ifndef SQLITE_IOCAP_SAFE_APPEND
+#define SQLITE_IOCAP_SAFE_APPEND 0x00000200
+#endif
+#ifndef SQLITE_IOCAP_SEQUENTIAL
+#define SQLITE_IOCAP_SEQUENTIAL 0x00000400
+#endif
+#ifndef SQLITE_IOCAP_UNDELETABLE_WHEN_OPEN
+#define SQLITE_IOCAP_UNDELETABLE_WHEN_OPEN 0x00000800
+#endif
+#ifndef SQLITE_IOCAP_POWERSAFE_OVERWRITE
+#define SQLITE_IOCAP_POWERSAFE_OVERWRITE 0x00001000
+#endif
+#ifndef SQLITE_IOCAP_IMMUTABLE
+#define SQLITE_IOCAP_IMMUTABLE 0x00002000
+#endif
+#ifndef SQLITE_IOCAP_BATCH_ATOMIC
+#define SQLITE_IOCAP_BATCH_ATOMIC 0x00004000
+#endif
+#ifndef SQLITE_IOCAP_SUBPAGE_READ
+#define SQLITE_IOCAP_SUBPAGE_READ 0x00008000
+#endif
+
+// File locking levels (VFS xLock / xUnlock)
+#ifndef SQLITE_LOCK_NONE
+#define SQLITE_LOCK_NONE 0
+#endif
+#ifndef SQLITE_LOCK_SHARED
+#define SQLITE_LOCK_SHARED 1
+#endif
+#ifndef SQLITE_LOCK_RESERVED
+#define SQLITE_LOCK_RESERVED 2
+#endif
+#ifndef SQLITE_LOCK_PENDING
+#define SQLITE_LOCK_PENDING 3
+#endif
+#ifndef SQLITE_LOCK_EXCLUSIVE
+#define SQLITE_LOCK_EXCLUSIVE 4
+#endif
+
+// Synchronization flags (VFS xSync)
+#ifndef SQLITE_SYNC_NORMAL
+#define SQLITE_SYNC_NORMAL 0x00002
+#endif
+#ifndef SQLITE_SYNC_FULL
+#define SQLITE_SYNC_FULL 0x00003
+#endif
+#ifndef SQLITE_SYNC_DATAONLY
+#define SQLITE_SYNC_DATAONLY 0x00010
+#endif
+
+// Access flags (VFS xAccess)
+#ifndef SQLITE_ACCESS_EXISTS
+#define SQLITE_ACCESS_EXISTS 0
+#endif
+#ifndef SQLITE_ACCESS_READWRITE
+#define SQLITE_ACCESS_READWRITE 1
+#endif
+#ifndef SQLITE_ACCESS_READ
+#define SQLITE_ACCESS_READ 2
+#endif
+
+// Shared-memory lock flags (VFS xShmLock)
+#ifndef SQLITE_SHM_UNLOCK
+#define SQLITE_SHM_UNLOCK 1
+#endif
+#ifndef SQLITE_SHM_LOCK
+#define SQLITE_SHM_LOCK 2
+#endif
+#ifndef SQLITE_SHM_SHARED
+#define SQLITE_SHM_SHARED 4
+#endif
+#ifndef SQLITE_SHM_EXCLUSIVE
+#define SQLITE_SHM_EXCLUSIVE 8
+#endif
+#ifndef SQLITE_SHM_NLOCK
+#define SQLITE_SHM_NLOCK 8
+#endif
+
+// Mutex types (sqlite3_mutex_alloc)
+#ifndef SQLITE_MUTEX_FAST
+#define SQLITE_MUTEX_FAST 0
+#endif
+#ifndef SQLITE_MUTEX_RECURSIVE
+#define SQLITE_MUTEX_RECURSIVE 1
+#endif
+#ifndef SQLITE_MUTEX_STATIC_MAIN
+#define SQLITE_MUTEX_STATIC_MAIN 2
+#endif
+#ifndef SQLITE_MUTEX_STATIC_MEM
+#define SQLITE_MUTEX_STATIC_MEM 3
+#endif
+#ifndef SQLITE_MUTEX_STATIC_OPEN
+#define SQLITE_MUTEX_STATIC_OPEN 4
+#endif
+#ifndef SQLITE_MUTEX_STATIC_PRNG
+#define SQLITE_MUTEX_STATIC_PRNG 5
+#endif
+#ifndef SQLITE_MUTEX_STATIC_LRU
+#define SQLITE_MUTEX_STATIC_LRU 6
+#endif
+#ifndef SQLITE_MUTEX_STATIC_PMEM
+#define SQLITE_MUTEX_STATIC_PMEM 7
+#endif
+#ifndef SQLITE_MUTEX_STATIC_APP1
+#define SQLITE_MUTEX_STATIC_APP1 8
+#endif
+#ifndef SQLITE_MUTEX_STATIC_APP2
+#define SQLITE_MUTEX_STATIC_APP2 9
+#endif
+#ifndef SQLITE_MUTEX_STATIC_APP3
+#define SQLITE_MUTEX_STATIC_APP3 10
+#endif
+#ifndef SQLITE_MUTEX_STATIC_VFS1
+#define SQLITE_MUTEX_STATIC_VFS1 11
+#endif
+#ifndef SQLITE_MUTEX_STATIC_VFS2
+#define SQLITE_MUTEX_STATIC_VFS2 12
+#endif
+#ifndef SQLITE_MUTEX_STATIC_VFS3
+#define SQLITE_MUTEX_STATIC_VFS3 13
+#endif
+
+// Dynamic string transfer flags (sqlite3_result_str)
+#ifndef SQLITE_COPY
+#define SQLITE_COPY 0
+#endif
+#ifndef SQLITE_XFER
+#define SQLITE_XFER 1
+#endif
+#ifndef SQLITE_FINISH
+#define SQLITE_FINISH 2
+#endif
+
+// Test control opcodes (sqlite3_test_control)
+#ifndef SQLITE_TESTCTRL_PRNG_SAVE
+#define SQLITE_TESTCTRL_PRNG_SAVE 5
+#endif
+#ifndef SQLITE_TESTCTRL_PRNG_RESTORE
+#define SQLITE_TESTCTRL_PRNG_RESTORE 6
+#endif
+#ifndef SQLITE_TESTCTRL_FK_NO_ACTION
+#define SQLITE_TESTCTRL_FK_NO_ACTION 7
+#endif
+#ifndef SQLITE_TESTCTRL_BITVEC_TEST
+#define SQLITE_TESTCTRL_BITVEC_TEST 8
+#endif
+#ifndef SQLITE_TESTCTRL_FAULT_INSTALL
+#define SQLITE_TESTCTRL_FAULT_INSTALL 9
+#endif
+#ifndef SQLITE_TESTCTRL_BENIGN_MALLOC_HOOKS
+#define SQLITE_TESTCTRL_BENIGN_MALLOC_HOOKS 10
+#endif
+#ifndef SQLITE_TESTCTRL_PENDING_BYTE
+#define SQLITE_TESTCTRL_PENDING_BYTE 11
+#endif
+#ifndef SQLITE_TESTCTRL_ASSERT
+#define SQLITE_TESTCTRL_ASSERT 12
+#endif
+#ifndef SQLITE_TESTCTRL_ALWAYS
+#define SQLITE_TESTCTRL_ALWAYS 13
+#endif
+#ifndef SQLITE_TESTCTRL_JSON_SELFCHECK
+#define SQLITE_TESTCTRL_JSON_SELFCHECK 14
+#endif
+#ifndef SQLITE_TESTCTRL_OPTIMIZATIONS
+#define SQLITE_TESTCTRL_OPTIMIZATIONS 15
+#endif
+#ifndef SQLITE_TESTCTRL_GETOPT
+#define SQLITE_TESTCTRL_GETOPT 16
+#endif
+#ifndef SQLITE_TESTCTRL_INTERNAL_FUNCTIONS
+#define SQLITE_TESTCTRL_INTERNAL_FUNCTIONS 17
+#endif
+#ifndef SQLITE_TESTCTRL_LOCALTIME_FAULT
+#define SQLITE_TESTCTRL_LOCALTIME_FAULT 18
+#endif
+#ifndef SQLITE_TESTCTRL_ONCE_RESET_THRESHOLD
+#define SQLITE_TESTCTRL_ONCE_RESET_THRESHOLD 19
+#endif
+#ifndef SQLITE_TESTCTRL_NEVER_CORRUPT
+#define SQLITE_TESTCTRL_NEVER_CORRUPT 20
+#endif
+#ifndef SQLITE_TESTCTRL_VDBE_COVERAGE
+#define SQLITE_TESTCTRL_VDBE_COVERAGE 21
+#endif
+#ifndef SQLITE_TESTCTRL_BYTEORDER
+#define SQLITE_TESTCTRL_BYTEORDER 22
+#endif
+#ifndef SQLITE_TESTCTRL_ISINIT
+#define SQLITE_TESTCTRL_ISINIT 23
+#endif
+#ifndef SQLITE_TESTCTRL_SORTER_MMAP
+#define SQLITE_TESTCTRL_SORTER_MMAP 24
+#endif
+#ifndef SQLITE_TESTCTRL_IMPOSTER
+#define SQLITE_TESTCTRL_IMPOSTER 25
+#endif
+#ifndef SQLITE_TESTCTRL_PARSER_COVERAGE
+#define SQLITE_TESTCTRL_PARSER_COVERAGE 26
+#endif
+#ifndef SQLITE_TESTCTRL_RESULT_INTREAL
+#define SQLITE_TESTCTRL_RESULT_INTREAL 27
+#endif
+#ifndef SQLITE_TESTCTRL_PRNG_SEED
+#define SQLITE_TESTCTRL_PRNG_SEED 28
+#endif
+#ifndef SQLITE_TESTCTRL_EXTRA_SCHEMA_CHECKS
+#define SQLITE_TESTCTRL_EXTRA_SCHEMA_CHECKS 29
+#endif
+#ifndef SQLITE_TESTCTRL_SEEK_COUNT
+#define SQLITE_TESTCTRL_SEEK_COUNT 30
+#endif
+#ifndef SQLITE_TESTCTRL_TRACEFLAGS
+#define SQLITE_TESTCTRL_TRACEFLAGS 31
+#endif
+#ifndef SQLITE_TESTCTRL_TUNE
+#define SQLITE_TESTCTRL_TUNE 32
+#endif
+#ifndef SQLITE_TESTCTRL_LOGEST
+#define SQLITE_TESTCTRL_LOGEST 33
+#endif
+#ifndef SQLITE_TESTCTRL_ATOF
+#define SQLITE_TESTCTRL_ATOF 34
+#endif
+
+// Win32 directory types (sqlite3_win32_set_directory)
+#ifndef SQLITE_WIN32_DATA_DIRECTORY_TYPE
+#define SQLITE_WIN32_DATA_DIRECTORY_TYPE 1
+#endif
+#ifndef SQLITE_WIN32_TEMP_DIRECTORY_TYPE
+#define SQLITE_WIN32_TEMP_DIRECTORY_TYPE 2
 #endif

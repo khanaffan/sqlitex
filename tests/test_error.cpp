@@ -112,5 +112,53 @@ TEST(ErrorTest, ChangesetApplyError) {
     EXPECT_STREQ(e.what(), "apply failed");
 }
 
+// ============================================================================
+// ExtendedErrorCode mapping, construction, and formatting
+// ============================================================================
+
+TEST(ErrorTest, ExtendedErrorCodeMappingAndPrimaryExtraction) {
+    EXPECT_EQ(primary_error_code(ExtendedErrorCode::ConstraintUnique),
+              ErrorCode::Constraint);
+    EXPECT_EQ(primary_error_code(ExtendedErrorCode::BusyRecovery),
+              ErrorCode::Busy);
+    EXPECT_EQ(primary_error_code(ExtendedErrorCode::IoErrRead),
+              ErrorCode::IoErr);
+    EXPECT_EQ(primary_error_code(ExtendedErrorCode::ReadOnlyRecovery),
+              ErrorCode::ReadOnly);
+
+    const int unique_rc = static_cast<int>(ExtendedErrorCode::ConstraintUnique);
+    EXPECT_EQ(map_extended_error_code(unique_rc),
+              ExtendedErrorCode::ConstraintUnique);
+    EXPECT_EQ(map_error_code(unique_rc), ErrorCode::Constraint);
+
+    Error e(ExtendedErrorCode::ConstraintUnique, "unique failed");
+    EXPECT_EQ(e.error_code(), ErrorCode::Constraint);
+    EXPECT_EQ(e.extended_error_code(), ExtendedErrorCode::ConstraintUnique);
+    EXPECT_EQ(e.extended_code(), unique_rc);
+    EXPECT_STREQ(e.what(), "unique failed");
+
+    // Formatting support
+    EXPECT_FALSE(
+        std::format("{}", ExtendedErrorCode::ConstraintUnique).empty());
+    EXPECT_FALSE(std::format("{}", TextEncoding::Utf8).empty());
+}
+
+TEST(ErrorTest, DatabaseExtendedErrorCodeOnUniqueViolation) {
+    Database db(":memory:");
+    db.execute("CREATE TABLE u(id INTEGER PRIMARY KEY, k TEXT UNIQUE);");
+    db.execute("INSERT INTO u VALUES (1, 'dup');");
+
+    try {
+        db.execute("INSERT INTO u VALUES (2, 'dup');");
+        FAIL() << "Expected ConstraintError";
+    } catch (const ConstraintError& e) {
+        EXPECT_EQ(e.error_code(), ErrorCode::Constraint);
+        EXPECT_EQ(e.extended_error_code(), ExtendedErrorCode::ConstraintUnique);
+    }
+
+    EXPECT_EQ(db.error_code(), ErrorCode::Constraint);
+    EXPECT_EQ(db.extended_error_code(), ExtendedErrorCode::ConstraintUnique);
+}
+
 } // anonymous namespace
 } // namespace sqlitex

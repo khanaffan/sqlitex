@@ -208,5 +208,118 @@ TEST(Fts5ExtensionTest, CustomTokenizerAndAuxiliaryFunction) {
     EXPECT_GE(aux_freed.load(), 1);
 }
 
+TEST(ExtensionsTest,
+     RTreeStatefulGeometryQueryInfoAccessorsAndFts5FindTokenizer) {
+    Database db(":memory:");
+    db.execute(
+        "CREATE VIRTUAL TABLE boxes USING rtree(id, minX, maxX, minY, maxY);"
+        "INSERT INTO boxes VALUES (1, 0, 10, 0, 10);"
+        "INSERT INTO boxes VALUES (2, 20, 30, 20, 30);");
+
+    // Stateful 1st-gen RTree geometry callback using
+    // RTreeGeometry::set_user_data
+    static std::atomic<int> geom_state_freed{0};
+    geom_state_freed.store(0);
+    register_rtree_geometry_callback(
+        db, "stateful_box",
+        [](RTreeGeometry& geom, std::span<const double> coords) -> bool {
+            if (!geom.user_data()) {
+                geom.set_user_data(new int(1), [](void* p) {
+                    delete static_cast<int*>(p);
+                    geom_state_freed.fetch_add(1);
+                });
+            }
+            EXPECT_EQ(geom.param_count(), 2);
+            double px = geom.param(0);
+            double py = geom.param(1);
+            return px >= coords[0] && px <= coords[1] && py >= coords[2] &&
+                   py <= coords[3];
+        });
+
+    auto hit = db.query_value<int64_t>(
+        "SELECT id FROM boxes WHERE id MATCH stateful_box(5, 5);");
+    EXPECT_EQ(hit, 1);
+    EXPECT_GE(geom_state_freed.load(), 1);
+
+    // 2nd-gen RTreeQueryInfo getters (within, score, queue_counts)
+    bool checked_getters = false;
+    register_rtree_query_callback(db, "scored_check", [&](RTreeQueryInfo& q) {
+        q.set_within(RTreeWithin::FullyWithin);
+        q.set_score(1.5);
+        EXPECT_EQ(q.within(), RTreeWithin::FullyWithin);
+        EXPECT_DOUBLE_EQ(q.score(), 1.5);
+        auto counts = q.queue_counts();
+        EXPECT_FALSE(counts.empty());
+        checked_getters = true;
+    });
+    auto all_boxes =
+        db.query("SELECT id FROM boxes WHERE id MATCH scored_check();");
+    EXPECT_EQ(all_boxes.size(), 2U);
+    EXPECT_TRUE(checked_getters);
+
+    // Fts5Api::find_tokenizer -> Fts5TokenizerInstance
+    auto api = Fts5Api::from_database(db);
+    auto tok = api.find_tokenizer("unicode61");
+    ASSERT_TRUE(static_cast<bool>(tok));
+    std::vector<std::string> tokens;
+    tok.tokenize(Fts5TokenizeFlag::Document, "Hello, SQLite5 World!",
+                 [&](Fts5TokenFlags, std::string_view t, int, int) {
+                     tokens.emplace_back(t);
+                     return 0;
+                 });
+    ASSERT_EQ(tokens.size(), 3U);
+    EXPECT_EQ(tokens[0], "hello");
+    EXPECT_EQ(tokens[1], "sqlite5");
+    EXPECT_EQ(tokens[2], "world");
+}
+
+TEST(Fts5Test, TokenizerInstanceAndApiTrackDatabaseLifetime) {
+    // 1. Live Fts5TokenizerInstance blocks try_close / close_strict with Busy.
+    {
+        Database db(":memory:");
+        auto api = Fts5Api::from_database(db);
+        {
+            auto tok = api.find_tokenizer("unicode61");
+            auto res = db.try_close();
+            ASSERT_FALSE(res.has_value());
+            EXPECT_EQ(res.error().error_code(), ErrorCode::Busy);
+            EXPECT_THROW(db.close_strict(), BusyError);
+        }
+        EXPECT_NO_THROW(db.close_strict());
+        EXPECT_FALSE(static_cast<bool>(db));
+    }
+
+    // 2. Closing / destroying Database while Fts5Api & Fts5TokenizerInstance
+    //    are still alive tears down the tokenizer before sqlite3_close_v2()
+    //    and subsequent operations fail cleanly with MisuseError.
+    {
+        std::unique_ptr<Fts5Api> lingering_api;
+        std::unique_ptr<Fts5TokenizerInstance> lingering_tok;
+        {
+            Database db(":memory:");
+            lingering_api =
+                std::make_unique<Fts5Api>(Fts5Api::from_database(db));
+            lingering_tok = std::make_unique<Fts5TokenizerInstance>(
+                lingering_api->find_tokenizer("unicode61"));
+        }
+
+        EXPECT_FALSE(static_cast<bool>(*lingering_api));
+        EXPECT_EQ(lingering_api->handle(), nullptr);
+        EXPECT_EQ(lingering_api->version(), 0);
+        EXPECT_FALSE(static_cast<bool>(*lingering_tok));
+
+        EXPECT_THROW((void)lingering_api->find_tokenizer("unicode61"),
+                     MisuseError);
+        EXPECT_THROW(
+            lingering_tok->tokenize(
+                Fts5TokenizeFlag::Document, "hello",
+                [](Fts5TokenFlags, std::string_view, int, int) { return 0; }),
+            MisuseError);
+
+        EXPECT_NO_THROW(lingering_tok.reset());
+        EXPECT_NO_THROW(lingering_api.reset());
+    }
+}
+
 } // namespace
 } // namespace sqlitex

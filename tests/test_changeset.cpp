@@ -834,5 +834,246 @@ TEST_F(ChangesetTest, IteratorFromStreamError) {
     EXPECT_THROW(iter.next(), Error);
 }
 
+TEST_F(ChangesetTest, ValueRefsConflictRefExceptionPropagationAndPatchsetV2V3) {
+    Database target(":memory:");
+    target.execute(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, quantity "
+        "INTEGER)");
+    target.execute("INSERT INTO items VALUES (1, 'TargetName', 999)");
+
+    Session s1(db_, "main");
+    s1.enable(true);
+    s1.attach_all();
+    db_.execute("INSERT INTO items VALUES (3, 'Inserted', 5)");
+    db_.execute("UPDATE items SET quantity = 77 WHERE id = 1");
+
+    Changeset cs = s1.changeset();
+    Patchset ps = s1.patchset();
+
+    // Test old_value_ref / new_value_ref & old_value_raw error on INSERT
+    {
+        auto it = cs.changes();
+        bool saw_insert = false;
+        bool saw_update = false;
+        while (it.next()) {
+            if (it.op() == ChangeOperation::Insert) {
+                saw_insert = true;
+                auto nv = it.new_value_ref(1);
+                ASSERT_TRUE(nv.has_value());
+                EXPECT_EQ(nv->as_text(), "Inserted");
+                // INSERT has no old values -> std::nullopt; out-of-range throws
+                EXPECT_FALSE(it.old_value_ref(0).has_value());
+                EXPECT_THROW((void)it.new_value_ref(999), RangeError);
+            } else if (it.op() == ChangeOperation::Update) {
+                saw_update = true;
+                auto ov = it.old_value_ref(2);
+                auto nv = it.new_value_ref(2);
+                ASSERT_TRUE(ov.has_value());
+                ASSERT_TRUE(nv.has_value());
+                EXPECT_EQ(ov->as_int64(), 10);
+                EXPECT_EQ(nv->as_int64(), 77);
+            }
+        }
+        EXPECT_TRUE(saw_insert);
+        EXPECT_TRUE(saw_update);
+    }
+
+    // Conflict callback receives conflict_value_ref / conflict_is_null AND
+    // C++ exceptions thrown from callbacks propagate safely across C shims!
+    struct CustomBoom : std::runtime_error {
+        using std::runtime_error::runtime_error;
+    };
+    bool saw_conflict_ref = false;
+    EXPECT_THROW(cs.apply(target,
+                          [&](ConflictType type,
+                              const ChangesetIterator& it) -> ChangesetAction {
+                              if (type == ConflictType::Data) {
+                                  EXPECT_FALSE(it.conflict_is_null(1));
+                                  EXPECT_EQ(it.conflict_value_ref(1).as_text(),
+                                            "TargetName");
+                                  saw_conflict_ref = true;
+                                  throw CustomBoom("callback exploded");
+                              }
+                              return ChangesetAction::Omit;
+                          }),
+                 CustomBoom);
+    EXPECT_TRUE(saw_conflict_ref);
+
+    // apply_v2 with table_filter excluding 'items' applies nothing
+    cs.apply_v2(
+        target,
+        [](ConflictType, const ChangesetIterator&) {
+            return ChangesetAction::Abort;
+        },
+        ApplyFlags{}, nullptr,
+        [](std::string_view tbl) { return tbl != "items"; });
+    EXPECT_EQ(target.query_value<int64_t>("SELECT COUNT(*) FROM items"), 1);
+
+    // Patchset::copy_from, concat, apply_v2, apply_v3
+    Patchset ps_copy = Patchset::copy_from(ps.bytes());
+    EXPECT_EQ(ps_copy.size(), ps.size());
+
+    Session s2(db_, "main");
+    s2.enable(true);
+    s2.attach_all();
+    db_.execute("INSERT INTO items VALUES (4, 'Fourth', 8)");
+    Patchset ps2 = s2.patchset();
+    Patchset ps_merged = ps_copy.concat(ps2);
+    EXPECT_FALSE(ps_merged.empty());
+
+    Database target2(":memory:");
+    target2.execute(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, quantity "
+        "INTEGER)");
+    target2.execute("INSERT INTO items VALUES (1, 'Widget', 10)");
+
+    // apply_v3 skips id=4
+    ps_merged.apply_v3(
+        target2,
+        [](ConflictType, const ChangesetIterator&) {
+            return ChangesetAction::Replace;
+        },
+        [](const ChangesetIterator& it) {
+            if (it.op() == ChangeOperation::Insert) {
+                return it.new_int(0).value_or(0) != 4;
+            }
+            return true;
+        });
+    EXPECT_EQ(target2.query_value<int64_t>("SELECT COUNT(*) FROM items"), 2);
+    EXPECT_EQ(
+        target2.query_value<int64_t>("SELECT quantity FROM items WHERE id = 1"),
+        77);
+}
+
+TEST_F(ChangesetTest, ThrowingFilterRollsBackEarlierAppliedChanges) {
+    struct FilterBoom : std::runtime_error {
+        using std::runtime_error::runtime_error;
+    };
+
+    // Prepare a two-table source & target so apply_v2 table_filter sees t1
+    // (allowed & applied) followed by t2 (throws), and apply_v3 change_filter
+    // sees row 1 (allowed & applied) followed by row 2 (throws).
+    Database src(":memory:");
+    src.execute(
+        "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v TEXT);"
+        "CREATE TABLE t2 (id INTEGER PRIMARY KEY, v TEXT);");
+    Session s(src, "main");
+    s.attach_all();
+    src.execute(
+        "INSERT INTO t1 VALUES (1, 'a'), (2, 'b');"
+        "INSERT INTO t2 VALUES (10, 'x');");
+    Changeset cs = s.changeset();
+
+    auto make_target = []() {
+        Database target(":memory:");
+        target.execute(
+            "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v TEXT);"
+            "CREATE TABLE t2 (id INTEGER PRIMARY KEY, v TEXT);");
+        return target;
+    };
+
+    // 1. apply_v2 throwing table_filter must roll back t1 rows.
+    {
+        Database target = make_target();
+        EXPECT_THROW(cs.apply_v2(
+                         target,
+                         [](ConflictType, const ChangesetIterator&) {
+                             return ChangesetAction::Abort;
+                         },
+                         ApplyFlags{}, nullptr,
+                         [](std::string_view tbl) -> bool {
+                             if (tbl == "t2") {
+                                 throw FilterBoom("boom on t2");
+                             }
+                             return true;
+                         }),
+                     FilterBoom);
+        EXPECT_EQ(target.query_value<int64_t>("SELECT COUNT(*) FROM t1"), 0);
+        EXPECT_EQ(target.query_value<int64_t>("SELECT COUNT(*) FROM t2"), 0);
+    }
+
+    // 2. apply_v2_stream throwing table_filter must also roll back t1 rows.
+    {
+        Database target = make_target();
+        EXPECT_THROW(Changeset::apply_v2_stream(
+                         target, make_stream_input(cs.bytes()),
+                         [](ConflictType, const ChangesetIterator&) {
+                             return ChangesetAction::Abort;
+                         },
+                         ApplyFlags{}, nullptr,
+                         [](std::string_view tbl) -> bool {
+                             if (tbl == "t2") {
+                                 throw FilterBoom("stream boom on t2");
+                             }
+                             return true;
+                         }),
+                     FilterBoom);
+        EXPECT_EQ(target.query_value<int64_t>("SELECT COUNT(*) FROM t1"), 0);
+        EXPECT_EQ(target.query_value<int64_t>("SELECT COUNT(*) FROM t2"), 0);
+    }
+
+    // 3. apply_v3 throwing change_filter on second row rolls back first row.
+    {
+        Database target = make_target();
+        int seen = 0;
+        EXPECT_THROW(cs.apply_v3(
+                         target,
+                         [](ConflictType, const ChangesetIterator&) {
+                             return ChangesetAction::Abort;
+                         },
+                         [&](const ChangesetIterator&) -> bool {
+                             if (++seen == 2) {
+                                 throw FilterBoom("boom on 2nd change");
+                             }
+                             return true;
+                         }),
+                     FilterBoom);
+        EXPECT_EQ(target.query_value<int64_t>("SELECT COUNT(*) FROM t1"), 0);
+        EXPECT_EQ(target.query_value<int64_t>("SELECT COUNT(*) FROM t2"), 0);
+    }
+
+    // 4. apply_v3_stream throwing change_filter rolls back earlier rows.
+    {
+        Database target = make_target();
+        int seen = 0;
+        EXPECT_THROW(Changeset::apply_v3_stream(
+                         target, make_stream_input(cs.bytes()),
+                         [](ConflictType, const ChangesetIterator&) {
+                             return ChangesetAction::Abort;
+                         },
+                         [&](const ChangesetIterator&) -> bool {
+                             if (++seen == 2) {
+                                 throw FilterBoom("v3 stream boom");
+                             }
+                             return true;
+                         }),
+                     FilterBoom);
+        EXPECT_EQ(target.query_value<int64_t>("SELECT COUNT(*) FROM t1"), 0);
+        EXPECT_EQ(target.query_value<int64_t>("SELECT COUNT(*) FROM t2"), 0);
+    }
+
+    // 5. NoSavepoint propagates the exception without creating a savepoint
+    //    (caller rolls back its enclosing transaction).
+    {
+        Database target = make_target();
+        target.execute("BEGIN;");
+        EXPECT_THROW(cs.apply_v2(
+                         target,
+                         [](ConflictType, const ChangesetIterator&) {
+                             return ChangesetAction::Abort;
+                         },
+                         ApplyFlag::NoSavepoint, nullptr,
+                         [](std::string_view tbl) -> bool {
+                             if (tbl == "t2") {
+                                 throw FilterBoom("nosavepoint boom");
+                             }
+                             return true;
+                         }),
+                     FilterBoom);
+        target.execute("ROLLBACK;");
+        EXPECT_EQ(target.query_value<int64_t>("SELECT COUNT(*) FROM t1"), 0);
+    }
+}
+
 } // anonymous namespace
 } // namespace sqlitex

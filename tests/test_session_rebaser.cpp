@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -230,6 +231,44 @@ TEST(ChangegroupAdvancedTest, ProgrammaticBuilderAndPatchsetMode) {
     EXPECT_EQ(
         db2.query_value<std::string>("SELECT label FROM items WHERE id = 101;"),
         "built");
+}
+
+TEST(SessionAdvancedTest, RebaserIostreamOverload) {
+    Database db1(":memory:");
+    Database db2(":memory:");
+    const char* schema =
+        "CREATE TABLE kv(id INTEGER PRIMARY KEY, a TEXT);"
+        "INSERT INTO kv VALUES (1, 'init');";
+    db1.execute(schema);
+    db2.execute(schema);
+
+    Session s1(db1);
+    s1.attach("kv");
+    db1.execute("UPDATE kv SET a = 'local' WHERE id = 1;");
+    Changeset cs1 = s1.changeset();
+
+    Session s2(db2);
+    s2.attach("kv");
+    db2.execute("UPDATE kv SET a = 'remote' WHERE id = 1;");
+    Changeset cs2 = s2.changeset();
+
+    std::vector<std::byte> rebase_data;
+    cs2.apply_v2(
+        db1,
+        [](ConflictType, const ChangesetIterator&) {
+            return ChangesetAction::Omit;
+        },
+        ApplyFlags{}, &rebase_data);
+
+    Rebaser rebaser;
+    rebaser.configure(rebase_data);
+
+    std::string input_str(reinterpret_cast<const char*>(cs1.data()),
+                          cs1.size());
+    std::istringstream iss(input_str);
+    std::ostringstream oss;
+    rebaser.rebase_stream(iss, oss);
+    EXPECT_FALSE(oss.str().empty());
 }
 
 } // namespace

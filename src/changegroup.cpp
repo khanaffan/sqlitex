@@ -24,7 +24,7 @@ void throw_with_errmsg(int rc, char* err_msg, const char* fallback) {
     if (err_msg != nullptr) {
         sqlite3_free(err_msg);
     }
-    throw Error(map_error_code(rc), std::move(msg));
+    throw_on_error(rc, msg.c_str());
 }
 
 } // anonymous namespace
@@ -63,6 +63,10 @@ Changegroup& Changegroup::operator=(Changegroup&& other) noexcept {
 // ============================================================================
 // Configuration & Schema
 // ============================================================================
+
+void Changegroup::config(ChangegroupConfig op, void* arg) {
+    config(static_cast<int>(op), arg);
+}
 
 void Changegroup::config(int op, void* arg) {
     throw_on_error(sqlite3changegroup_config(group_, op, arg),
@@ -299,11 +303,19 @@ void Changegroup::add_stream(StreamInputFunc input) {
     throw_on_error(rc, "sqlite3changegroup_add_strm failed");
 }
 
+void Changegroup::add_stream(std::istream& is) {
+    add_stream(make_stream_input(is));
+}
+
 void Changegroup::output_stream(StreamOutputFunc output) {
     void* ctx = static_cast<void*>(&output);
     int const rc =
         sqlite3changegroup_output_strm(group_, detail::stream_output_shim, ctx);
     throw_on_error(rc, "sqlite3changegroup_output_strm failed");
+}
+
+void Changegroup::output_stream(std::ostream& os) {
+    output_stream(make_stream_output(os));
 }
 
 } // namespace sqlitex

@@ -1,10 +1,14 @@
 #include "sqlitex/virtual_table.h"
-#include "sqlitex/function.h"
+#include "sqlitex/database.h"
 #include "sqlitex/error.h"
+#include "sqlitex/function.h"
+
+#include "db_internal.h"
 
 #include <sqlite3.h>
 
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -56,7 +60,15 @@ IndexInfo::OrderBy IndexInfo::order_by(int i) const noexcept {
 }
 
 bool IndexInfo::col_used(int column) const noexcept {
-    return (info_->colUsed & (static_cast<sqlite3_uint64>(1) << column)) != 0;
+    if (column < 0) {
+        return false;
+    }
+    int const bit = column >= 63 ? 63 : column;
+    return (info_->colUsed & (static_cast<sqlite3_uint64>(1) << bit)) != 0;
+}
+
+uint64_t IndexInfo::col_used_mask() const noexcept {
+    return static_cast<uint64_t>(info_->colUsed);
 }
 
 void IndexInfo::set_omit(int constraint_index, bool omit) {
@@ -105,6 +117,16 @@ std::optional<Value> IndexInfo::rhs_value(int constraint_index) const {
     int rc = sqlite3_vtab_rhs_value(info_, constraint_index, &val);
     if (rc == SQLITE_OK && val != nullptr) {
         return Value::from_sqlite3_value(val);
+    }
+    return std::nullopt;
+}
+
+std::optional<ValueRef> IndexInfo::rhs_value_ref(
+    int constraint_index) const noexcept {
+    sqlite3_value* val = nullptr;
+    int rc = sqlite3_vtab_rhs_value(info_, constraint_index, &val);
+    if (rc == SQLITE_OK && val != nullptr) {
+        return ValueRef(val);
     }
     return std::nullopt;
 }
@@ -158,6 +180,31 @@ int Cursor::filter_raw(int idx_num, const char* idx_str,
     return filter(idx_num, idx_str, owned);
 }
 
+int Cursor::column_raw(FunctionContext& ctx, int i) {
+    ctx.set_result(column(i));
+    return SQLITE_OK;
+}
+
+int VirtualTable::update_raw(std::span<const ValueRef> argv, int64_t* p_rowid) {
+    std::vector<Value> owned;
+    owned.reserve(argv.size());
+    for (const auto& ref : argv) {
+        owned.push_back(ref.handle() ? ref.to_value() : Value{});
+    }
+    return update(owned, p_rowid);
+}
+
+void VirtualTable::set_error_message(std::string_view msg) {
+    if (raw_vtab_ != nullptr) {
+        sqlite3_free(raw_vtab_->zErrMsg);
+        raw_vtab_->zErrMsg =
+            sqlite3_mprintf("%.*s", static_cast<int>(msg.size()),
+                            msg.empty() ? "" : msg.data());
+    } else {
+        pending_error_msg_.assign(msg);
+    }
+}
+
 int VirtualTable::declare_vtab(sqlite3* db, std::string_view schema) {
     std::string schema_str(schema);
     return sqlite3_declare_vtab(db, schema_str.c_str());
@@ -178,35 +225,67 @@ ConflictResolution VirtualTable::vtab_on_conflict(sqlite3* db) noexcept {
 // ModuleRegistration
 // ============================================================================
 
-ModuleRegistration::ModuleRegistration(sqlite3* db, std::string name,
-                                       std::shared_ptr<void> module_ctx)
-    : db_(db), name_(std::move(name)), module_ctx_(std::move(module_ctx)) {
+namespace {
+
+struct ModuleRegState {
+    sqlite3* db = nullptr;
+    std::string name;
+    std::shared_ptr<void> module_ctx;
+    std::shared_ptr<detail::DbLifetime> lifetime;
+    detail::DbLifetime::Token dep_token = 0;
+
+    void detach_on_db_close() noexcept {
+        db = nullptr;
+    }
+
+    void unregister_now() noexcept {
+        if (lifetime && dep_token != 0) {
+            lifetime->unregister(dep_token);
+            dep_token = 0;
+        }
+        if (db != nullptr && !name.empty()) {
+            sqlite3_create_module_v2(db, name.c_str(), nullptr, nullptr,
+                                     nullptr);
+            db = nullptr;
+        }
+        module_ctx.reset();
+    }
+
+    ~ModuleRegState() {
+        unregister_now();
+    }
+};
+
+} // anonymous namespace
+
+ModuleRegistration::ModuleRegistration(std::shared_ptr<void> state) noexcept
+    : state_(std::move(state)) {
 }
 
 ModuleRegistration::~ModuleRegistration() {
-    if (db_ && !name_.empty()) {
-        sqlite3_create_module_v2(db_, name_.c_str(), nullptr, nullptr, nullptr);
+    if (auto s = std::static_pointer_cast<ModuleRegState>(state_)) {
+        s->unregister_now();
     }
 }
 
 ModuleRegistration::ModuleRegistration(ModuleRegistration&& other) noexcept
-    : db_(std::exchange(other.db_, nullptr)),
-      name_(std::move(other.name_)),
-      module_ctx_(std::move(other.module_ctx_)) {
+    : state_(std::move(other.state_)) {
 }
 
 ModuleRegistration& ModuleRegistration::operator=(
     ModuleRegistration&& other) noexcept {
     if (this != &other) {
-        if (db_ && !name_.empty()) {
-            sqlite3_create_module_v2(db_, name_.c_str(), nullptr, nullptr,
-                                     nullptr);
+        if (auto s = std::static_pointer_cast<ModuleRegState>(state_)) {
+            s->unregister_now();
         }
-        db_ = std::exchange(other.db_, nullptr);
-        name_ = std::move(other.name_);
-        module_ctx_ = std::move(other.module_ctx_);
+        state_ = std::move(other.state_);
     }
     return *this;
+}
+
+ModuleRegistration::operator bool() const noexcept {
+    auto s = std::static_pointer_cast<ModuleRegState>(state_);
+    return s != nullptr && s->db != nullptr;
 }
 
 // ============================================================================
@@ -215,10 +294,24 @@ ModuleRegistration& ModuleRegistration::operator=(
 
 namespace detail {
 
+struct VTabAccess {
+    static void set_raw(VirtualTable& vt, sqlite3_vtab* raw) noexcept {
+        vt.raw_vtab_ = raw;
+    }
+    static std::string take_pending_error(VirtualTable& vt) noexcept {
+        return std::exchange(vt.pending_error_msg_, {});
+    }
+};
+
+using VtabScalarFunc =
+    std::function<void(FunctionContext&, std::span<const ValueRef>)>;
+
 /// VTab embedding: sqlite3_vtab must be the first member (per SQLite ABI).
 struct VTabImpl {
     sqlite3_vtab base{};
     std::unique_ptr<VirtualTable> impl{};
+    std::map<std::pair<int, std::string>, std::unique_ptr<VtabScalarFunc>>
+        owned_overloads{};
 };
 
 /// Cursor embedding: sqlite3_vtab_cursor must be the first member.
@@ -249,6 +342,13 @@ static inline ModuleCtx* from_aux(void* p) {
     return sp->get();
 }
 
+static inline void set_vtab_err(sqlite3_vtab* vtab, const char* msg) noexcept {
+    if (vtab != nullptr && msg != nullptr) {
+        sqlite3_free(vtab->zErrMsg);
+        vtab->zErrMsg = sqlite3_mprintf("%s", msg);
+    }
+}
+
 } // namespace detail
 } // namespace sqlitex
 
@@ -259,6 +359,28 @@ static inline ModuleCtx* from_aux(void* p) {
 // non-conforming per [dcl.link]/4; since SQLite uses function pointers
 // (not name lookup), extern "C" linkage is not required.
 // ============================================================================
+
+static void vtab_overload_scalar_shim(sqlite3_context* ctx, int argc,
+                                      sqlite3_value** argv) {
+    auto* fn =
+        static_cast<sqlitex::detail::VtabScalarFunc*>(sqlite3_user_data(ctx));
+    try {
+        sqlitex::FunctionContext fctx(ctx);
+        std::vector<sqlitex::ValueRef> args;
+        args.reserve(argc > 0 ? static_cast<std::size_t>(argc) : 0);
+        for (int i = 0; i < argc; ++i) {
+            args.emplace_back(argv[i]);
+        }
+        (*fn)(fctx, args);
+    } catch (const sqlitex::Error& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+        sqlite3_result_error_code(ctx, e.extended_code());
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "unknown C++ exception in vtab function", -1);
+    }
+}
 
 static int xCreate_shim(sqlite3* db, void* pAux, int argc,
                         const char* const* argv, sqlite3_vtab** pp_vtab,
@@ -281,14 +403,24 @@ static int xCreate_shim(sqlite3* db, void* pAux, int argc,
 
         int rc = impl->create(db, arg_views);
         if (rc != SQLITE_OK) {
+            auto err = sqlitex::detail::VTabAccess::take_pending_error(*impl);
+            if (!err.empty() && pzErr != nullptr) {
+                *pzErr = sqlite3_mprintf("%s", err.c_str());
+            }
             return rc;
         }
 
         auto vtab = std::make_unique<sqlitex::detail::VTabImpl>();
+        sqlitex::detail::VTabAccess::set_raw(*impl, &vtab->base);
         vtab->impl = std::move(impl);
         *pp_vtab = &vtab->base;
-        vtab.release(); // ownership → SQLite (freed in xDisconnect_shim)
+        vtab.release(); // ownership → SQLite (freed in xDisconnect/xDestroy)
         return SQLITE_OK;
+    } catch (const sqlitex::Error& e) {
+        if (pzErr != nullptr) {
+            *pzErr = sqlite3_mprintf("%s", e.what());
+        }
+        return e.extended_code();
     } catch (const std::exception& e) {
         if (pzErr != nullptr) {
             *pzErr = sqlite3_mprintf("%s", e.what());
@@ -323,14 +455,24 @@ static int xConnect_shim(sqlite3* db, void* pAux, int argc,
 
         int rc = impl->connect(db, arg_views);
         if (rc != SQLITE_OK) {
+            auto err = sqlitex::detail::VTabAccess::take_pending_error(*impl);
+            if (!err.empty() && pzErr != nullptr) {
+                *pzErr = sqlite3_mprintf("%s", err.c_str());
+            }
             return rc;
         }
 
         auto vtab = std::make_unique<sqlitex::detail::VTabImpl>();
+        sqlitex::detail::VTabAccess::set_raw(*impl, &vtab->base);
         vtab->impl = std::move(impl);
         *pp_vtab = &vtab->base;
         vtab.release();
         return SQLITE_OK;
+    } catch (const sqlitex::Error& e) {
+        if (pzErr != nullptr) {
+            *pzErr = sqlite3_mprintf("%s", e.what());
+        }
+        return e.extended_code();
     } catch (const std::exception& e) {
         if (pzErr != nullptr) {
             *pzErr = sqlite3_mprintf("%s", e.what());
@@ -348,7 +490,14 @@ static int xBestIndex_shim(sqlite3_vtab* vtab, sqlite3_index_info* idx) {
     try {
         sqlitex::IndexInfo info(idx);
         return sqlitex::detail::from_vtab(vtab)->impl->best_index(info);
+    } catch (const sqlitex::Error& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return e.extended_code();
+    } catch (const std::exception& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return SQLITE_ERROR;
     } catch (...) {
+        sqlitex::detail::set_vtab_err(vtab, "unknown C++ exception");
         return SQLITE_ERROR;
     }
 }
@@ -357,6 +506,7 @@ static int xDisconnect_shim(sqlite3_vtab* vtab) {
     try {
         auto* v = sqlitex::detail::from_vtab(vtab);
         int rc = v->impl->disconnect();
+        sqlitex::detail::VTabAccess::set_raw(*v->impl, nullptr);
         v->impl.reset();
         delete v; // allocated in xCreate_shim / xConnect_shim
         return rc;
@@ -367,10 +517,26 @@ static int xDisconnect_shim(sqlite3_vtab* vtab) {
 
 static int xDestroy_shim(sqlite3_vtab* vtab) {
     try {
-        int rc = sqlitex::detail::from_vtab(vtab)->impl->destroy();
-        // xDisconnect follows to free the struct
+        auto* v = sqlitex::detail::from_vtab(vtab);
+        int rc = v->impl->destroy();
+        // Per SQLite's sqlite3VtabCallDestroy(), xDestroy is called INSTEAD of
+        // xDisconnect; SQLite clears pVtab only when xDestroy returns
+        // SQLITE_OK. Free VTabImpl when rc == SQLITE_OK so it never leaks; on
+        // error SQLite retains pVtab and invokes xDisconnect later.
+        if (rc == SQLITE_OK) {
+            sqlitex::detail::VTabAccess::set_raw(*v->impl, nullptr);
+            v->impl.reset();
+            delete v;
+        }
         return rc;
+    } catch (const sqlitex::Error& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return e.extended_code();
+    } catch (const std::exception& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return SQLITE_ERROR;
     } catch (...) {
+        sqlitex::detail::set_vtab_err(vtab, "unknown C++ exception");
         return SQLITE_ERROR;
     }
 }
@@ -388,7 +554,14 @@ static int xOpen_shim(sqlite3_vtab* vtab, sqlite3_vtab_cursor** pp_cursor) {
         *pp_cursor = &cursor->base;
         cursor.release(); // ownership → SQLite (freed in xClose_shim)
         return SQLITE_OK;
+    } catch (const sqlitex::Error& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return e.extended_code();
+    } catch (const std::exception& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return SQLITE_ERROR;
     } catch (...) {
+        sqlitex::detail::set_vtab_err(vtab, "unknown C++ exception");
         return SQLITE_ERROR;
     }
 }
@@ -408,13 +581,20 @@ static int xFilter_shim(sqlite3_vtab_cursor* cur, int idx_num,
                         const char* idx_str, int argc, sqlite3_value** argv) {
     try {
         std::vector<sqlitex::ValueRef> args;
-        args.reserve(static_cast<std::size_t>(argc));
+        args.reserve(argc > 0 ? static_cast<std::size_t>(argc) : 0);
         for (int i = 0; i < argc; ++i) {
             args.emplace_back(argv[i]);
         }
         return sqlitex::detail::from_cursor(cur)->impl->filter_raw(
             idx_num, idx_str, args);
+    } catch (const sqlitex::Error& e) {
+        sqlitex::detail::set_vtab_err(cur->pVtab, e.what());
+        return e.extended_code();
+    } catch (const std::exception& e) {
+        sqlitex::detail::set_vtab_err(cur->pVtab, e.what());
+        return SQLITE_ERROR;
     } catch (...) {
+        sqlitex::detail::set_vtab_err(cur->pVtab, "unknown C++ exception");
         return SQLITE_ERROR;
     }
 }
@@ -422,7 +602,14 @@ static int xFilter_shim(sqlite3_vtab_cursor* cur, int idx_num,
 static int xNext_shim(sqlite3_vtab_cursor* cur) {
     try {
         return sqlitex::detail::from_cursor(cur)->impl->next();
+    } catch (const sqlitex::Error& e) {
+        sqlitex::detail::set_vtab_err(cur->pVtab, e.what());
+        return e.extended_code();
+    } catch (const std::exception& e) {
+        sqlitex::detail::set_vtab_err(cur->pVtab, e.what());
+        return SQLITE_ERROR;
     } catch (...) {
+        sqlitex::detail::set_vtab_err(cur->pVtab, "unknown C++ exception");
         return SQLITE_ERROR;
     }
 }
@@ -439,9 +626,15 @@ static int xColumn_shim(sqlite3_vtab_cursor* cur, sqlite3_context* ctx,
                         int col) {
     try {
         sqlitex::FunctionContext fctx(ctx);
-        fctx.set_result(sqlitex::detail::from_cursor(cur)->impl->column(col));
-        return SQLITE_OK;
+        return sqlitex::detail::from_cursor(cur)->impl->column_raw(fctx, col);
+    } catch (const sqlitex::Error& e) {
+        sqlitex::detail::set_vtab_err(cur->pVtab, e.what());
+        return e.extended_code();
+    } catch (const std::exception& e) {
+        sqlitex::detail::set_vtab_err(cur->pVtab, e.what());
+        return SQLITE_ERROR;
     } catch (...) {
+        sqlitex::detail::set_vtab_err(cur->pVtab, "unknown C++ exception");
         return SQLITE_ERROR;
     }
 }
@@ -450,7 +643,14 @@ static int xRowid_shim(sqlite3_vtab_cursor* cur, sqlite3_int64* p_rowid) {
     try {
         *p_rowid = sqlitex::detail::from_cursor(cur)->impl->rowid();
         return SQLITE_OK;
+    } catch (const sqlitex::Error& e) {
+        sqlitex::detail::set_vtab_err(cur->pVtab, e.what());
+        return e.extended_code();
+    } catch (const std::exception& e) {
+        sqlitex::detail::set_vtab_err(cur->pVtab, e.what());
+        return SQLITE_ERROR;
     } catch (...) {
+        sqlitex::detail::set_vtab_err(cur->pVtab, "unknown C++ exception");
         return SQLITE_ERROR;
     }
 }
@@ -458,15 +658,21 @@ static int xRowid_shim(sqlite3_vtab_cursor* cur, sqlite3_int64* p_rowid) {
 static int xUpdate_shim(sqlite3_vtab* vtab, int argc, sqlite3_value** argv,
                         sqlite3_int64* p_rowid) {
     try {
-        std::vector<sqlitex::Value> args;
-        args.reserve(static_cast<std::size_t>(argc));
+        std::vector<sqlitex::ValueRef> args;
+        args.reserve(argc > 0 ? static_cast<std::size_t>(argc) : 0);
         for (int i = 0; i < argc; ++i) {
-            args.push_back(argv[i] ? sqlitex::Value::from_sqlite3_value(argv[i])
-                                   : sqlitex::Value{});
+            args.emplace_back(argv[i]);
         }
-        return sqlitex::detail::from_vtab(vtab)->impl->update(
+        return sqlitex::detail::from_vtab(vtab)->impl->update_raw(
             args, reinterpret_cast<int64_t*>(p_rowid));
+    } catch (const sqlitex::Error& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return e.extended_code();
+    } catch (const std::exception& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return SQLITE_ERROR;
     } catch (...) {
+        sqlitex::detail::set_vtab_err(vtab, "unknown C++ exception");
         return SQLITE_ERROR;
     }
 }
@@ -474,6 +680,12 @@ static int xUpdate_shim(sqlite3_vtab* vtab, int argc, sqlite3_value** argv,
 static int xBegin_shim(sqlite3_vtab* vtab) {
     try {
         return sqlitex::detail::from_vtab(vtab)->impl->begin_txn();
+    } catch (const sqlitex::Error& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return e.extended_code();
+    } catch (const std::exception& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return SQLITE_ERROR;
     } catch (...) {
         return SQLITE_ERROR;
     }
@@ -482,6 +694,12 @@ static int xBegin_shim(sqlite3_vtab* vtab) {
 static int xSync_shim(sqlite3_vtab* vtab) {
     try {
         return sqlitex::detail::from_vtab(vtab)->impl->sync();
+    } catch (const sqlitex::Error& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return e.extended_code();
+    } catch (const std::exception& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return SQLITE_ERROR;
     } catch (...) {
         return SQLITE_ERROR;
     }
@@ -490,6 +708,12 @@ static int xSync_shim(sqlite3_vtab* vtab) {
 static int xCommit_shim(sqlite3_vtab* vtab) {
     try {
         return sqlitex::detail::from_vtab(vtab)->impl->commit_txn();
+    } catch (const sqlitex::Error& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return e.extended_code();
+    } catch (const std::exception& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return SQLITE_ERROR;
     } catch (...) {
         return SQLITE_ERROR;
     }
@@ -498,6 +722,12 @@ static int xCommit_shim(sqlite3_vtab* vtab) {
 static int xRollback_shim(sqlite3_vtab* vtab) {
     try {
         return sqlitex::detail::from_vtab(vtab)->impl->rollback_txn();
+    } catch (const sqlitex::Error& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return e.extended_code();
+    } catch (const std::exception& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return SQLITE_ERROR;
     } catch (...) {
         return SQLITE_ERROR;
     }
@@ -508,8 +738,32 @@ static int xFindFunction_shim(sqlite3_vtab* vtab, int n_arg, const char* z_name,
                                                sqlite3_value**),
                               void** pp_arg) {
     try {
-        return sqlitex::detail::from_vtab(vtab)->impl->find_function(
-            n_arg, z_name, px_func, pp_arg);
+        auto* v = sqlitex::detail::from_vtab(vtab);
+        if (auto res = v->impl->find_function_cpp(
+                n_arg, z_name ? std::string_view(z_name) : std::string_view{});
+            res && res->func) {
+            std::string key_name;
+            if (z_name != nullptr) {
+                key_name.assign(z_name);
+                for (char& ch : key_name) {
+                    if (ch >= 'A' && ch <= 'Z') {
+                        ch = static_cast<char>(ch - 'A' + 'a');
+                    }
+                }
+            }
+            auto& slot =
+                v->owned_overloads[std::make_pair(n_arg, std::move(key_name))];
+            if (!slot) {
+                slot = std::make_unique<sqlitex::detail::VtabScalarFunc>(
+                    std::move(res->func));
+            } else {
+                *slot = std::move(res->func);
+            }
+            *px_func = &vtab_overload_scalar_shim;
+            *pp_arg = slot.get();
+            return res->priority;
+        }
+        return v->impl->find_function(n_arg, z_name, px_func, pp_arg);
     } catch (...) {
         return 0;
     }
@@ -519,6 +773,12 @@ static int xRename_shim(sqlite3_vtab* vtab, const char* z_new) {
     try {
         return sqlitex::detail::from_vtab(vtab)->impl->rename(
             z_new ? std::string_view(z_new) : std::string_view{});
+    } catch (const sqlitex::Error& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return e.extended_code();
+    } catch (const std::exception& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return SQLITE_ERROR;
     } catch (...) {
         return SQLITE_ERROR;
     }
@@ -528,6 +788,12 @@ static int xSavepoint_shim(sqlite3_vtab* vtab, int savepoint) {
     try {
         return sqlitex::detail::from_vtab(vtab)->impl->savepoint(
             sqlitex::SavepointOp::Begin, savepoint);
+    } catch (const sqlitex::Error& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return e.extended_code();
+    } catch (const std::exception& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return SQLITE_ERROR;
     } catch (...) {
         return SQLITE_ERROR;
     }
@@ -537,6 +803,12 @@ static int xRelease_shim(sqlite3_vtab* vtab, int savepoint) {
     try {
         return sqlitex::detail::from_vtab(vtab)->impl->savepoint(
             sqlitex::SavepointOp::Release, savepoint);
+    } catch (const sqlitex::Error& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return e.extended_code();
+    } catch (const std::exception& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return SQLITE_ERROR;
     } catch (...) {
         return SQLITE_ERROR;
     }
@@ -546,6 +818,40 @@ static int xRollbackTo_shim(sqlite3_vtab* vtab, int savepoint) {
     try {
         return sqlitex::detail::from_vtab(vtab)->impl->savepoint(
             sqlitex::SavepointOp::Rollback, savepoint);
+    } catch (const sqlitex::Error& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return e.extended_code();
+    } catch (const std::exception& e) {
+        sqlitex::detail::set_vtab_err(vtab, e.what());
+        return SQLITE_ERROR;
+    } catch (...) {
+        return SQLITE_ERROR;
+    }
+}
+
+static int xIntegrity_shim(sqlite3_vtab* vtab, const char* z_schema,
+                           const char* z_tabname, int flags, char** pz_err) {
+    try {
+        std::optional<std::string> err_out;
+        int rc = sqlitex::detail::from_vtab(vtab)->impl->integrity(
+            z_schema ? std::string_view(z_schema) : std::string_view{},
+            z_tabname ? std::string_view(z_tabname) : std::string_view{}, flags,
+            err_out);
+        if (rc == SQLITE_OK && err_out.has_value() && pz_err != nullptr) {
+            *pz_err = sqlite3_mprintf("%.*s", static_cast<int>(err_out->size()),
+                                      err_out->empty() ? "" : err_out->data());
+        }
+        return rc;
+    } catch (const sqlitex::Error& e) {
+        if (pz_err != nullptr) {
+            *pz_err = sqlite3_mprintf("%s", e.what());
+        }
+        return e.extended_code();
+    } catch (const std::exception& e) {
+        if (pz_err != nullptr) {
+            *pz_err = sqlite3_mprintf("%s", e.what());
+        }
+        return SQLITE_ERROR;
     } catch (...) {
         return SQLITE_ERROR;
     }
@@ -556,14 +862,14 @@ namespace detail {
 
 /// Build the sqlite3_module struct with all C shim pointers.
 /// Must be kept alive for the lifetime of the module registration.
-static sqlite3_module make_module() {
+static sqlite3_module make_module(const ModuleOptions& options) {
     sqlite3_module m = {};
-    m.iVersion = 3;
-    m.xCreate = xCreate_shim;
+    m.iVersion = options.support_integrity ? 4 : 3;
+    m.xCreate = options.eponymous_only ? nullptr : xCreate_shim;
     m.xConnect = xConnect_shim;
     m.xBestIndex = xBestIndex_shim;
     m.xDisconnect = xDisconnect_shim;
-    m.xDestroy = xDestroy_shim;
+    m.xDestroy = options.eponymous_only ? nullptr : xDestroy_shim;
     m.xOpen = xOpen_shim;
     m.xClose = xClose_shim;
     m.xFilter = xFilter_shim;
@@ -571,17 +877,23 @@ static sqlite3_module make_module() {
     m.xEof = xEof_shim;
     m.xColumn = xColumn_shim;
     m.xRowid = xRowid_shim;
-    m.xUpdate = xUpdate_shim;
-    m.xBegin = xBegin_shim;
-    m.xSync = xSync_shim;
-    m.xCommit = xCommit_shim;
-    m.xRollback = xRollback_shim;
+    if (!options.read_only) {
+        m.xUpdate = xUpdate_shim;
+        m.xBegin = xBegin_shim;
+        m.xSync = xSync_shim;
+        m.xCommit = xCommit_shim;
+        m.xRollback = xRollback_shim;
+        m.xRename = xRename_shim;
+        // xSavepoint / xRelease / xRollbackTo require iVersion >= 2.
+        m.xSavepoint = xSavepoint_shim;
+        m.xRelease = xRelease_shim;
+        m.xRollbackTo = xRollbackTo_shim;
+    }
     m.xFindFunction = xFindFunction_shim;
-    m.xRename = xRename_shim;
-    // xSavepoint / xRelease / xRollbackTo require iVersion >= 2.
-    m.xSavepoint = xSavepoint_shim;
-    m.xRelease = xRelease_shim;
-    m.xRollbackTo = xRollbackTo_shim;
+    m.xShadowName = options.shadow_name;
+    if (options.support_integrity) {
+        m.xIntegrity = xIntegrity_shim;
+    }
     return m;
 }
 
@@ -592,10 +904,12 @@ static sqlite3_module make_module() {
 // ============================================================================
 
 ModuleRegistration create_module_impl(
-    sqlite3* db, std::string_view name,
-    std::function<std::unique_ptr<VirtualTable>()> factory) {
+    Database& db, std::string_view name,
+    std::function<std::unique_ptr<VirtualTable>()> factory,
+    ModuleOptions options) {
+    sqlite3* raw_db = db.handle();
     auto mod_ctx = std::make_shared<detail::ModuleCtx>();
-    mod_ctx->module = detail::make_module();
+    mod_ctx->module = detail::make_module(options);
     mod_ctx->factory = std::move(factory);
 
     // Pass a copy of the shared_ptr to SQLite as pClientData.
@@ -604,12 +918,26 @@ ModuleRegistration create_module_impl(
 
     std::string name_str(name);
     int rc = sqlite3_create_module_v2(
-        db, name_str.c_str(), &mod_ctx->module, client_data, [](void* p) {
+        raw_db, name_str.c_str(), &mod_ctx->module, client_data, [](void* p) {
             delete static_cast<std::shared_ptr<detail::ModuleCtx>*>(p);
         });
-    throw_on_error(rc, db);
+    throw_on_error(rc, raw_db);
 
-    return ModuleRegistration(db, std::move(name_str), std::move(mod_ctx));
+    auto state = std::make_shared<ModuleRegState>();
+    state->db = raw_db;
+    state->name = std::move(name_str);
+    state->module_ctx = std::move(mod_ctx);
+    state->lifetime = detail::DatabaseAccess::lifetime(db);
+    if (state->lifetime) {
+        std::weak_ptr<ModuleRegState> weak = state;
+        state->dep_token = state->lifetime->register_dependent([weak]() {
+            if (auto locked = weak.lock()) {
+                locked->detach_on_db_close();
+            }
+        });
+    }
+
+    return ModuleRegistration(std::move(state));
 }
 
 } // namespace sqlitex

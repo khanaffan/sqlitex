@@ -25,6 +25,10 @@ enum class ChangeRow : int {
     New = 1,
 };
 
+enum class ChangegroupConfig : int {
+    Patchset = SQLITE_CHANGEGROUP_CONFIG_PATCHSET,
+};
+
 // ============================================================================
 // Changegroup — RAII wrapper for sqlite3_changegroup*
 // ============================================================================
@@ -124,6 +128,9 @@ class SQLITEX_EXPORT Changegroup {
 
     // === Configuration & Schema ===
 
+    /// Type-safe wrapper for sqlite3changegroup_config().
+    void config(ChangegroupConfig op, void* arg);
+
     /// Raw wrapper for sqlite3changegroup_config().
     void config(int op, void* arg);
 
@@ -185,8 +192,14 @@ class SQLITEX_EXPORT Changegroup {
     /// Add a changeset from a streaming input callback.
     void add_stream(StreamInputFunc input);
 
+    /// Add a changeset from an std::istream.
+    void add_stream(std::istream& is);
+
     /// Output the merged changeset via a streaming output callback.
     void output_stream(StreamOutputFunc output);
+
+    /// Output the merged changeset to an std::ostream.
+    void output_stream(std::ostream& os);
 
     private:
     sqlite3_changegroup* group_ = nullptr;

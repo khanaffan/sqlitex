@@ -21,6 +21,20 @@ Backup::Backup(Database& dest, Database& source, std::string_view dest_name,
     }
 }
 
+Expected<Backup> Backup::try_init(Database& dest, Database& source,
+                                  std::string_view dest_name,
+                                  std::string_view source_name) {
+    std::string dest_str(dest_name);
+    std::string src_str(source_name);
+    sqlite3_backup* raw = sqlite3_backup_init(dest.handle(), dest_str.c_str(),
+                                              source.handle(), src_str.c_str());
+    if (raw == nullptr) {
+        return std::unexpected(
+            make_sqlite_error(sqlite3_errcode(dest.handle()), dest.handle()));
+    }
+    return Backup(raw, &dest);
+}
+
 Backup::~Backup() {
     if (backup_ != nullptr) {
         sqlite3_backup_finish(backup_);
@@ -107,6 +121,19 @@ void Backup::finish() {
     if (rc != SQLITE_OK) {
         throw_sqlite_error(rc, dest_ ? dest_->handle() : nullptr);
     }
+}
+
+Expected<void> Backup::try_finish() {
+    if (backup_ == nullptr) {
+        return {};
+    }
+    sqlite3_backup* b = std::exchange(backup_, nullptr);
+    int rc = sqlite3_backup_finish(b);
+    if (rc != SQLITE_OK) {
+        return std::unexpected(
+            make_sqlite_error(rc, dest_ ? dest_->handle() : nullptr));
+    }
+    return {};
 }
 
 int Backup::remaining() const noexcept {

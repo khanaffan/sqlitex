@@ -32,6 +32,10 @@ enum class SessionObjectConfig : int {
     RowId = SQLITE_SESSION_OBJCONFIG_ROWID,
 };
 
+enum class SessionConfig : int {
+    StreamSize = SQLITE_SESSION_CONFIG_STRMSIZE,
+};
+
 /// Records row changes made through one Database connection to one schema.
 ///
 /// SQLite sessions only track tables with an explicitly declared PRIMARY KEY.
@@ -57,12 +61,8 @@ class SQLITEX_EXPORT Session {
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
 
-    [[nodiscard]] explicit operator bool() const noexcept {
-        return session_ != nullptr;
-    }
-    [[nodiscard]] sqlite3_session* handle() noexcept {
-        return session_;
-    }
+    [[nodiscard]] explicit operator bool() const noexcept;
+    [[nodiscard]] sqlite3_session* handle() noexcept;
 
     // === Control ===
 
@@ -71,10 +71,16 @@ class SQLITEX_EXPORT Session {
     /// disabled).
     bool enable(bool enabled = true);
 
+    /// Query whether change tracking is currently enabled without modifying it.
+    [[nodiscard]] bool is_enabled() const noexcept;
+
     /// Enable or disable recording of indirect changes (trigger-fired).
     /// @return Previous indirect state (true = was enabled, false = was
     /// disabled).
     bool set_indirect(bool indirect = true);
+
+    /// Query whether indirect change recording is enabled without modifying it.
+    [[nodiscard]] bool is_indirect() const noexcept;
 
     // === Table Attachment ===
 
@@ -91,6 +97,10 @@ class SQLITEX_EXPORT Session {
 
     /// Set a table filter callback. The callback is invoked the first time
     /// a table is written; return true to track changes for that table.
+    /// If the callback throws an exception, the exception is captured on the
+    /// session and rethrown by subsequent extraction calls (`changeset()`,
+    /// `patchset()`, streaming extraction, `add_diff()`, `diff()`) so silent
+    /// data loss cannot occur.
     void set_table_filter(SessionTableFilter filter);
 
     // === Changeset / Patchset Extraction ===
@@ -103,12 +113,16 @@ class SQLITEX_EXPORT Session {
     /// changesets.
     [[nodiscard]] Patchset patchset();
 
+    /// Append a diff of a single table against another attached database on
+    /// the same connection without extracting the changeset yet. Call
+    /// multiple times to accumulate diffs for several tables, then call
+    /// changeset() or patchset().
+    void add_diff(std::string_view table_name,
+                  std::string_view from_db = "main");
+
     /// Compute a diff of a single table against another attached database
     /// on the same connection, and return the accumulated changeset.
-    /// The two tables must have matching names, columns in the same order, and
-    /// the same PRIMARY KEY definition. If the table is absent from this
-    /// Session's schema or has no PRIMARY KEY, no diff is produced.
-    /// The diff is appended to changes already recorded by this Session.
+    /// Equivalent to add_diff(table_name, from_db) followed by changeset().
     [[nodiscard]] Changeset diff(std::string_view table_name,
                                  std::string_view from_db = "main");
 
@@ -149,6 +163,9 @@ class SQLITEX_EXPORT Session {
 
     // === Global Session Config ===
 
+    /// Type-safe wrapper for sqlite3session_config().
+    static void config(SessionConfig op, void* arg);
+
     /// Raw wrapper for sqlite3session_config().
     static void config(int op, void* arg);
 
@@ -159,11 +176,11 @@ class SQLITEX_EXPORT Session {
     [[nodiscard]] static int stream_chunk_size();
 
     private:
-    sqlite3_session* session_ = nullptr;
-    Database* db_ = nullptr;
+    struct Impl;
+    std::shared_ptr<Impl> impl_{};
 
-    // Kept alive for the C callback shim
-    std::unique_ptr<SessionTableFilter> filter_cb_{};
+    void ensure_active() const;
+    void check_ready_for_extract() const;
 };
 
 } // namespace sqlitex

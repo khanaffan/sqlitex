@@ -451,5 +451,121 @@ TEST_F(SessionTest, DiffFreshSessionContainsOnlyDiff) {
     EXPECT_GT(change_count, 0);
 }
 
+TEST_F(SessionTest, QueryStateAddDiffAndClearTableFilter) {
+    Session session(db_, "main");
+    EXPECT_TRUE(session.is_enabled());
+    session.enable(false);
+    EXPECT_FALSE(session.is_enabled());
+    session.enable(true);
+    EXPECT_TRUE(session.is_enabled());
+
+    EXPECT_FALSE(session.is_indirect());
+    session.set_indirect(true);
+    EXPECT_TRUE(session.is_indirect());
+    session.set_indirect(false);
+    EXPECT_FALSE(session.is_indirect());
+
+    // Set a filter excluding everything, then clear it with empty callback
+    session.set_table_filter([](std::string_view) { return false; });
+    db_.execute("INSERT INTO items VALUES (10, 'FilteredOut', 1)");
+    EXPECT_TRUE(session.is_empty());
+
+    session.set_table_filter({});
+    session.attach("items");
+    db_.execute("INSERT INTO items VALUES (11, 'Tracked', 2)");
+    EXPECT_FALSE(session.is_empty());
+
+    // add_diff accumulates into an existing session
+    test::TempFile ref_file;
+    {
+        Database ref(ref_file.path());
+        ref.execute(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, "
+            "quantity INTEGER DEFAULT 0)");
+        ref.execute("INSERT INTO items VALUES (1, 'Widget', 10)");
+    }
+    db_.execute("ATTACH DATABASE '" + std::string(ref_file.path()) +
+                "' AS diff_ref");
+
+    Session diff_sess(db_, "main");
+    diff_sess.attach("items");
+    diff_sess.add_diff("items", "diff_ref");
+    EXPECT_FALSE(diff_sess.is_empty());
+    EXPECT_FALSE(diff_sess.changeset().empty());
+}
+
+TEST_F(SessionTest, ThrowingTableFilterFailsExtractionConsistently) {
+    struct SessionFilterBoom : std::runtime_error {
+        using std::runtime_error::runtime_error;
+    };
+
+    db_.execute("CREATE TABLE bad_tbl (id INTEGER PRIMARY KEY, v TEXT)");
+
+    Session session(db_, "main");
+    session.set_table_filter([](std::string_view tbl) -> bool {
+        if (tbl == "bad_tbl") {
+            throw SessionFilterBoom("filter rejected table");
+        }
+        return true;
+    });
+
+    // Move session to verify move-stable callback context preserves capture.
+    Session moved(std::move(session));
+    EXPECT_FALSE(session); // NOLINT(bugprone-use-after-move)
+    ASSERT_TRUE(moved);
+
+    db_.execute("INSERT INTO items VALUES (20, 'Good', 1)");
+    db_.execute("INSERT INTO bad_tbl VALUES (1, 'TriggersThrow')");
+
+    // All extraction methods must rethrow consistently without clearing error.
+    EXPECT_THROW((void)moved.changeset(), SessionFilterBoom);
+    EXPECT_THROW((void)moved.changeset(), SessionFilterBoom);
+    EXPECT_THROW((void)moved.patchset(), SessionFilterBoom);
+    EXPECT_THROW(moved.changeset_stream(
+                     [](std::span<const std::byte>) -> int { return 0; }),
+                 SessionFilterBoom);
+    EXPECT_THROW(moved.patchset_stream(
+                     [](std::span<const std::byte>) -> int { return 0; }),
+                 SessionFilterBoom);
+    EXPECT_THROW(moved.add_diff("items", "main"), SessionFilterBoom);
+}
+
+TEST(SessionLifetimeTest, DatabaseStrictCloseAndCloseBeforeSession) {
+    // 1. try_close / close_strict must reject while a Session is live.
+    {
+        Database db(":memory:");
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INT)");
+        {
+            Session sess(db);
+            sess.attach("t");
+            auto res = db.try_close();
+            ASSERT_FALSE(res.has_value());
+            EXPECT_EQ(res.error().error_code(), ErrorCode::Busy);
+            EXPECT_TRUE(static_cast<bool>(db));
+            EXPECT_THROW(db.close_strict(), BusyError);
+            EXPECT_TRUE(static_cast<bool>(db));
+        }
+        EXPECT_NO_THROW(db.close_strict());
+        EXPECT_FALSE(static_cast<bool>(db));
+    }
+
+    // 2. Database::close() / ~Database() before ~Session() tears down the
+    //    session safely without UAF.
+    {
+        std::unique_ptr<Session> lingering;
+        {
+            Database db(":memory:");
+            db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INT)");
+            lingering = std::make_unique<Session>(db);
+            lingering->attach("t");
+            db.execute("INSERT INTO t VALUES (1, 10)");
+        }
+        // Database is now destroyed; lingering session must be detached.
+        EXPECT_FALSE(static_cast<bool>(*lingering));
+        EXPECT_THROW((void)lingering->changeset(), MisuseError);
+        EXPECT_NO_THROW(lingering.reset());
+    }
+}
+
 } // anonymous namespace
 } // namespace sqlitex

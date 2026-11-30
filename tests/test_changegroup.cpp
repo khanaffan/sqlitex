@@ -330,5 +330,12 @@ TEST_F(ChangegroupTest, AddAndOutputStreamRoundTrip) {
     EXPECT_EQ(*count, 1);
 }
 
+TEST_F(ChangegroupTest, ConfigPatchsetFlag) {
+    Changegroup group;
+    int flag = 1;
+    EXPECT_NO_THROW(group.config(ChangegroupConfig::Patchset, &flag));
+    EXPECT_TRUE(group.is_patchset_mode());
+}
+
 } // anonymous namespace
 } // namespace sqlitex

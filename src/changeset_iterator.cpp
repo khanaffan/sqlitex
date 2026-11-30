@@ -125,21 +125,43 @@ bool ChangesetIterator::is_indirect() const {
 sqlite3_value* ChangesetIterator::old_value_raw(int i) const {
     sqlite3_value* val = nullptr;
     int const rc = sqlite3changeset_old(iter_, i, &val);
-    // Non-OK means the value is not available (e.g. old on INSERT).
-    if (rc != SQLITE_OK) {
-        return nullptr;
+    if (rc == SQLITE_OK) {
+        return val;
     }
-    return val;
+    if (rc == SQLITE_MISUSE) {
+        const char* zTab = nullptr;
+        int nCol = 0;
+        int cur_op = 0;
+        int bIndirect = 0;
+        if (sqlite3changeset_op(iter_, &zTab, &nCol, &cur_op, &bIndirect) ==
+                SQLITE_OK &&
+            cur_op == SQLITE_INSERT) {
+            return nullptr;
+        }
+    }
+    throw_on_error(rc, "sqlite3changeset_old failed");
+    return nullptr;
 }
 
 sqlite3_value* ChangesetIterator::new_value_raw(int i) const {
     sqlite3_value* val = nullptr;
     int const rc = sqlite3changeset_new(iter_, i, &val);
-    // Non-OK means the value is not available (e.g. new on DELETE).
-    if (rc != SQLITE_OK) {
-        return nullptr;
+    if (rc == SQLITE_OK) {
+        return val;
     }
-    return val;
+    if (rc == SQLITE_MISUSE) {
+        const char* zTab = nullptr;
+        int nCol = 0;
+        int cur_op = 0;
+        int bIndirect = 0;
+        if (sqlite3changeset_op(iter_, &zTab, &nCol, &cur_op, &bIndirect) ==
+                SQLITE_OK &&
+            cur_op == SQLITE_DELETE) {
+            return nullptr;
+        }
+    }
+    throw_on_error(rc, "sqlite3changeset_new failed");
+    return nullptr;
 }
 
 sqlite3_value* ChangesetIterator::conflict_value_raw(int i) const {
@@ -205,6 +227,14 @@ std::optional<Value> ChangesetIterator::old_value(int i) const {
     return Value::from_sqlite3_value(val);
 }
 
+std::optional<ValueRef> ChangesetIterator::old_value_ref(int i) const {
+    sqlite3_value* val = old_value_raw(i);
+    if (val == nullptr) {
+        return std::nullopt;
+    }
+    return ValueRef(val);
+}
+
 // ============================================================================
 // New values
 // ============================================================================
@@ -264,13 +294,26 @@ std::optional<Value> ChangesetIterator::new_value(int i) const {
     return Value::from_sqlite3_value(val);
 }
 
+std::optional<ValueRef> ChangesetIterator::new_value_ref(int i) const {
+    sqlite3_value* val = new_value_raw(i);
+    if (val == nullptr) {
+        return std::nullopt;
+    }
+    return ValueRef(val);
+}
+
 // ============================================================================
 // Conflict values
 // ============================================================================
 
+bool ChangesetIterator::conflict_is_null(int i) const {
+    sqlite3_value* val = conflict_value_raw(i);
+    return val == nullptr || sqlite3_value_type(val) == SQLITE_NULL;
+}
+
 std::optional<int64_t> ChangesetIterator::conflict_int(int i) const {
     sqlite3_value* val = conflict_value_raw(i);
-    if (sqlite3_value_type(val) == SQLITE_NULL) {
+    if (val == nullptr || sqlite3_value_type(val) == SQLITE_NULL) {
         return std::nullopt;
     }
     return sqlite3_value_int64(val);
@@ -278,7 +321,7 @@ std::optional<int64_t> ChangesetIterator::conflict_int(int i) const {
 
 std::optional<double> ChangesetIterator::conflict_double(int i) const {
     sqlite3_value* val = conflict_value_raw(i);
-    if (sqlite3_value_type(val) == SQLITE_NULL) {
+    if (val == nullptr || sqlite3_value_type(val) == SQLITE_NULL) {
         return std::nullopt;
     }
     return sqlite3_value_double(val);
@@ -286,7 +329,7 @@ std::optional<double> ChangesetIterator::conflict_double(int i) const {
 
 std::optional<std::string> ChangesetIterator::conflict_text(int i) const {
     sqlite3_value* val = conflict_value_raw(i);
-    if (sqlite3_value_type(val) == SQLITE_NULL) {
+    if (val == nullptr || sqlite3_value_type(val) == SQLITE_NULL) {
         return std::nullopt;
     }
     const auto* text = reinterpret_cast<const char*>(sqlite3_value_text(val));
@@ -297,7 +340,7 @@ std::optional<std::string> ChangesetIterator::conflict_text(int i) const {
 std::optional<std::vector<std::byte>> ChangesetIterator::conflict_blob(
     int i) const {
     sqlite3_value* val = conflict_value_raw(i);
-    if (sqlite3_value_type(val) == SQLITE_NULL) {
+    if (val == nullptr || sqlite3_value_type(val) == SQLITE_NULL) {
         return std::nullopt;
     }
     const auto* data = static_cast<const std::byte*>(sqlite3_value_blob(val));
@@ -311,6 +354,10 @@ std::optional<std::vector<std::byte>> ChangesetIterator::conflict_blob(
 Value ChangesetIterator::conflict_value(int i) const {
     sqlite3_value* val = conflict_value_raw(i);
     return Value::from_sqlite3_value(val);
+}
+
+ValueRef ChangesetIterator::conflict_value_ref(int i) const {
+    return ValueRef(conflict_value_raw(i));
 }
 
 int ChangesetIterator::fk_conflict_count() const {
@@ -337,6 +384,11 @@ ChangesetIterator ChangesetIterator::from_stream(StreamInputFunc input,
     ChangesetIterator result(iter);
     result.stream_input_ = std::move(input_ptr);
     return result;
+}
+
+ChangesetIterator ChangesetIterator::from_stream(std::istream& is,
+                                                 ChangesetStartFlags flags) {
+    return from_stream(make_stream_input(is), flags);
 }
 
 } // namespace sqlitex

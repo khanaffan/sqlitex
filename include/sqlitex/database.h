@@ -7,9 +7,12 @@
 #include "sqlitex/error.h"
 #include "sqlitex/flags.h"
 #include "sqlitex/function.h"
+#include "sqlitex/mutex.h"
+#include "sqlitex/policy.h"
 #include "sqlitex/statement.h"
 #include "sqlitex/statement_cache.h"
 #include "sqlitex/value.h"
+#include "sqlitex/virtual_table.h"
 
 #include <chrono>
 #include <concepts>
@@ -35,6 +38,8 @@ class ModuleRegistration;
 class ScopedPolicy;
 namespace detail {
 struct PolicyAccess;
+class DbLifetime;
+struct DatabaseAccess;
 } // namespace detail
 
 // ============================================================================
@@ -71,6 +76,7 @@ enum class TransactionMode {
 };
 
 enum class TxnState : int {
+    NoSuchSchema = -1,
     None = SQLITE_TXN_NONE,
     Read = SQLITE_TXN_READ,
     Write = SQLITE_TXN_WRITE,
@@ -169,6 +175,64 @@ enum class LimitCategory : int {
     WorkerThreads = SQLITE_LIMIT_WORKER_THREADS,
     Schema = SQLITE_LIMIT_SCHEMA,
     TriggerSteps = SQLITE_LIMIT_TRIGGER_STEPS,
+    ParserDepth = SQLITE_LIMIT_PARSER_DEPTH,
+};
+
+enum class SetlkFlag : int {
+    None = 0,
+    BlockOnConnect = SQLITE_SETLK_BLOCK_ON_CONNECT,
+};
+
+template <>
+struct EnableBitmaskOperators<SetlkFlag> : std::true_type {};
+
+using SetlkFlags = Flags<SetlkFlag>;
+
+enum class FileControlOp : int {
+    LockState = SQLITE_FCNTL_LOCKSTATE,
+    GetLockProxyFile = SQLITE_FCNTL_GET_LOCKPROXYFILE,
+    SetLockProxyFile = SQLITE_FCNTL_SET_LOCKPROXYFILE,
+    LastErrno = SQLITE_FCNTL_LAST_ERRNO,
+    SizeHint = SQLITE_FCNTL_SIZE_HINT,
+    ChunkSize = SQLITE_FCNTL_CHUNK_SIZE,
+    FilePointer = SQLITE_FCNTL_FILE_POINTER,
+    SyncOmitted = SQLITE_FCNTL_SYNC_OMITTED,
+    Win32AvRetry = SQLITE_FCNTL_WIN32_AV_RETRY,
+    PersistWal = SQLITE_FCNTL_PERSIST_WAL,
+    Overwrite = SQLITE_FCNTL_OVERWRITE,
+    VfsName = SQLITE_FCNTL_VFSNAME,
+    PowerSafeOverwrite = SQLITE_FCNTL_POWERSAFE_OVERWRITE,
+    Pragma = SQLITE_FCNTL_PRAGMA,
+    BusyHandler = SQLITE_FCNTL_BUSYHANDLER,
+    TempFilename = SQLITE_FCNTL_TEMPFILENAME,
+    MmapSize = SQLITE_FCNTL_MMAP_SIZE,
+    Trace = SQLITE_FCNTL_TRACE,
+    HasMoved = SQLITE_FCNTL_HAS_MOVED,
+    Sync = SQLITE_FCNTL_SYNC,
+    CommitPhaseTwo = SQLITE_FCNTL_COMMIT_PHASETWO,
+    Win32SetHandle = SQLITE_FCNTL_WIN32_SET_HANDLE,
+    WalBlock = SQLITE_FCNTL_WAL_BLOCK,
+    ZipVfs = SQLITE_FCNTL_ZIPVFS,
+    Rbu = SQLITE_FCNTL_RBU,
+    VfsPointer = SQLITE_FCNTL_VFS_POINTER,
+    JournalPointer = SQLITE_FCNTL_JOURNAL_POINTER,
+    Win32GetHandle = SQLITE_FCNTL_WIN32_GET_HANDLE,
+    Pdb = SQLITE_FCNTL_PDB,
+    BeginAtomicWrite = SQLITE_FCNTL_BEGIN_ATOMIC_WRITE,
+    CommitAtomicWrite = SQLITE_FCNTL_COMMIT_ATOMIC_WRITE,
+    RollbackAtomicWrite = SQLITE_FCNTL_ROLLBACK_ATOMIC_WRITE,
+    LockTimeout = SQLITE_FCNTL_LOCK_TIMEOUT,
+    DataVersion = SQLITE_FCNTL_DATA_VERSION,
+    SizeLimit = SQLITE_FCNTL_SIZE_LIMIT,
+    CkptDone = SQLITE_FCNTL_CKPT_DONE,
+    ReserveBytes = SQLITE_FCNTL_RESERVE_BYTES,
+    CkptStart = SQLITE_FCNTL_CKPT_START,
+    ExternalReader = SQLITE_FCNTL_EXTERNAL_READER,
+    CksmFile = SQLITE_FCNTL_CKSM_FILE,
+    ResetCache = SQLITE_FCNTL_RESET_CACHE,
+    NullIo = SQLITE_FCNTL_NULL_IO,
+    BlockOnConnect = SQLITE_FCNTL_BLOCK_ON_CONNECT,
+    FileStat = SQLITE_FCNTL_FILESTAT,
 };
 
 enum class DbStatusOp : int {
@@ -201,13 +265,29 @@ struct ColumnMetadata {
     bool auto_increment = false;
 };
 
-struct TraceEvent {
+struct SQLITEX_EXPORT TraceEvent {
     TraceFlag type = TraceFlag::Stmt;
     sqlite3_stmt* stmt = nullptr;
     std::string_view sql;
     std::chrono::nanoseconds duration{0};
     void* p = nullptr;
     void* x = nullptr;
+
+    /// True if this SQLITE_TRACE_STMT event is for a trigger/subprogram
+    /// (whose SQL starts with "--").
+    [[nodiscard]] bool is_trigger() const noexcept {
+        return type == TraceFlag::Stmt && sql.size() >= 2 && sql[0] == '-' &&
+               sql[1] == '-';
+    }
+
+    /// Database handle for TraceFlag::Close events, or nullptr otherwise.
+    [[nodiscard]] sqlite3* close_db() const noexcept {
+        return type == TraceFlag::Close ? static_cast<sqlite3*>(p) : nullptr;
+    }
+
+    /// Return the expanded SQL (with bound parameters substituted) for the
+    /// traced statement, or empty string if stmt is null.
+    [[nodiscard]] std::string expanded_sql() const;
 };
 
 // ============================================================================
@@ -225,15 +305,22 @@ class SQLITEX_EXPORT SerializedDatabase {
     SerializedDatabase(const SerializedDatabase&) = delete;
     SerializedDatabase& operator=(const SerializedDatabase&) = delete;
 
-    /// Allocate an owned sqlite3_malloc64 buffer copied from `data`.
+    /// Allocate an owned sqlite3_malloc64 buffer of `capacity` bytes (or `size`
+    /// if `capacity < size`), zero-initialized up to `size`.
+    [[nodiscard]] static SerializedDatabase allocate(int64_t size,
+                                                     int64_t capacity = 0);
+
+    /// Allocate an owned sqlite3_malloc64 buffer copied from `data`, with
+    /// optional extra capacity for resizeable deserialization.
     [[nodiscard]] static SerializedDatabase copy_from(
-        std::span<const std::byte> data);
+        std::span<const std::byte> data, int64_t capacity = 0);
 
     template <ConstByteRange R>
         requires(
             !std::same_as<std::remove_cvref_t<R>, std::span<const std::byte>>)
-    [[nodiscard]] static SerializedDatabase copy_from(const R& data) {
-        return copy_from(to_const_bytes(data));
+    [[nodiscard]] static SerializedDatabase copy_from(const R& data,
+                                                      int64_t capacity = 0) {
+        return copy_from(to_const_bytes(data), capacity);
     }
 
     explicit operator bool() const noexcept {
@@ -248,6 +335,9 @@ class SQLITEX_EXPORT SerializedDatabase {
     }
     [[nodiscard]] int64_t size() const noexcept {
         return size_;
+    }
+    [[nodiscard]] int64_t capacity() const noexcept {
+        return capacity_;
     }
     [[nodiscard]] bool empty() const noexcept {
         return data_ == nullptr || size_ == 0;
@@ -283,12 +373,17 @@ class SQLITEX_EXPORT SerializedDatabase {
     private:
     friend class Database;
 
-    SerializedDatabase(unsigned char* data, int64_t size, bool owned) noexcept
-        : data_(data), size_(size), owned_(owned) {
+    SerializedDatabase(unsigned char* data, int64_t size, bool owned,
+                       int64_t capacity = -1) noexcept
+        : data_(data),
+          size_(size),
+          capacity_(capacity >= size ? capacity : size),
+          owned_(owned) {
     }
 
     unsigned char* data_ = nullptr;
     int64_t size_ = 0;
+    int64_t capacity_ = 0;
     bool owned_ = false;
 };
 
@@ -404,8 +499,19 @@ class SQLITEX_EXPORT Database {
         open(detail::path_to_utf8(path), flags, vfs);
     }
 
-    /// Close the database connection. Called automatically on destruction.
+    /// Close the database connection (sqlite3_close_v2). Called automatically
+    /// on destruction.
     void close() noexcept;
+
+    /// Strictly close the database connection (sqlite3_close). Throws BusyError
+    /// if unfinalized statements, open BlobIO handles, active Backup objects,
+    /// or dependent Session / ModuleRegistration / Fts5TokenizerInstance
+    /// objects remain, leaving the connection open.
+    void close_strict();
+
+    /// Non-throwing strict close (sqlite3_close). Returns Busy error if
+    /// dependent resources remain open, leaving the connection open.
+    [[nodiscard]] Expected<void> try_close() noexcept;
 
     explicit operator bool() const noexcept {
         return db_holder_ != nullptr;
@@ -518,15 +624,16 @@ class SQLITEX_EXPORT Database {
 
     using CollationCallback =
         std::function<int(std::string_view, std::string_view)>;
-    using CollationNeededCallback =
-        std::function<void(Database&, int text_rep, std::string_view name)>;
+    using CollationNeededCallback = std::function<void(
+        Database&, TextEncoding encoding, std::string_view name)>;
 
-    /// Register a UTF-8 custom collation sequence
-    /// (sqlite3_create_collation_v2).
-    void create_collation(std::string_view name, CollationCallback cb);
+    /// Register a custom collation sequence (sqlite3_create_collation_v2).
+    void create_collation(std::string_view name, CollationCallback cb,
+                          TextEncoding encoding = TextEncoding::Utf8);
 
     /// Unregister a previously registered collation sequence.
-    void drop_collation(std::string_view name);
+    void drop_collation(std::string_view name,
+                        TextEncoding encoding = TextEncoding::Utf8);
 
     /// Register a callback invoked when an unknown collation sequence is
     /// requested (sqlite3_collation_needed). Pass an empty callback to clear.
@@ -538,7 +645,8 @@ class SQLITEX_EXPORT Database {
     /// \return RAII handle; module is unregistered when destroyed.
     [[nodiscard]] ModuleRegistration create_module(
         std::string_view name,
-        std::function<std::unique_ptr<VirtualTable>()> factory);
+        std::function<std::unique_ptr<VirtualTable>()> factory,
+        ModuleOptions options = {});
 
     /// Drop all virtual table modules (or all except those listed in `keep`).
     void drop_modules();
@@ -571,24 +679,42 @@ class SQLITEX_EXPORT Database {
         SerializeFlags flags = SerializeFlag::None);
 
     /// Replace a database schema with an in-memory serialized image
-    /// (sqlite3_deserialize).
+    /// (sqlite3_deserialize). Pass `max_buf_size >= data.size()` to override
+    /// the buffer capacity (`szBuf`); default `-1` uses `data.capacity()`.
+    /// When `FreeOnClose` is not set, `max_buf_size` must not exceed
+    /// `data.capacity()` and `Resizeable` must not be set.
     void deserialize(std::string_view schema, SerializedDatabase&& data,
                      DeserializeFlags flags = DeserializeFlag::FreeOnClose |
-                                              DeserializeFlag::Resizeable);
+                                              DeserializeFlag::Resizeable,
+                     int64_t max_buf_size = -1);
 
-    /// Deserialize from a caller-owned byte buffer. When FreeOnClose is set in
-    /// `flags` (the default), the buffer is copied into SQLite-owned memory.
+    /// Deserialize from a caller-owned read-only byte view. When `FreeOnClose`
+    /// is set in `flags` (the default), the buffer is copied into SQLite-owned
+    /// memory of size `max_buf_size` (default `data.size()`). When
+    /// `FreeOnClose` is NOT set, `DeserializeFlag::ReadOnly` must be set,
+    /// `Resizeable` must not be set, and `max_buf_size` must not exceed
+    /// `data.size()`.
     void deserialize(std::string_view schema, std::span<const std::byte> data,
                      DeserializeFlags flags = DeserializeFlag::FreeOnClose |
-                                              DeserializeFlag::Resizeable);
+                                              DeserializeFlag::Resizeable,
+                     int64_t max_buf_size = -1);
+
+    /// Deserialize from a caller-owned mutable buffer whose backing capacity is
+    /// `buffer.size()` and whose initial database image occupies the first
+    /// `db_size` bytes (`0 <= db_size <= buffer.size()`). When `FreeOnClose` is
+    /// not set, SQLite operates directly in-place on `buffer` up to
+    /// `buffer.size()` bytes (`Resizeable` must not be set).
+    void deserialize(std::string_view schema, std::span<std::byte> buffer,
+                     int64_t db_size, DeserializeFlags flags = {});
 
     template <ConstByteRange R>
         requires(
             !std::same_as<std::remove_cvref_t<R>, std::span<const std::byte>>)
     void deserialize(std::string_view schema, const R& data,
                      DeserializeFlags flags = DeserializeFlag::FreeOnClose |
-                                              DeserializeFlag::Resizeable) {
-        deserialize(schema, to_const_bytes(data), flags);
+                                              DeserializeFlag::Resizeable,
+                     int64_t max_buf_size = -1) {
+        deserialize(schema, to_const_bytes(data), flags, max_buf_size);
     }
 
     // === WAL ===
@@ -639,8 +765,15 @@ class SQLITEX_EXPORT Database {
     void set_autovacuum_pages(AutovacuumPagesHook cb);
     void unlock_notify(UnlockNotifyHook cb);
 
+    /// Install or clear a persistent connection-level authorizer callback
+    /// (sqlite3_set_authorizer). Throws MisuseError if a ScopedPolicy is
+    /// currently active; any ScopedPolicy created afterwards temporarily
+    /// overrides this authorizer and restores it upon destruction.
+    void set_authorizer(AuthorizerCallback cb);
+
     /// Configure blocking lock timeout (sqlite3_setlk_timeout).
-    void setlk_timeout(std::chrono::milliseconds timeout, int flags = 0);
+    void setlk_timeout(std::chrono::milliseconds timeout,
+                       SetlkFlags flags = SetlkFlag::None);
 
     // === Query Execution ===
 
@@ -815,6 +948,8 @@ class SQLITEX_EXPORT Database {
 
     [[nodiscard]] int errcode() const noexcept;
     [[nodiscard]] int extended_errcode() const noexcept;
+    [[nodiscard]] ErrorCode error_code() const noexcept;
+    [[nodiscard]] ExtendedErrorCode extended_error_code() const noexcept;
     [[nodiscard]] std::string_view errmsg() const noexcept;
     [[nodiscard]] int error_offset() const noexcept;
     [[nodiscard]] int system_errno() const noexcept;
@@ -839,6 +974,15 @@ class SQLITEX_EXPORT Database {
     /// Query read-only status of a schema (sqlite3_db_readonly).
     [[nodiscard]] DbReadOnlyState db_readonly(
         std::string_view schema = "main") const noexcept;
+
+    /// Retrieve the connection's internal recursive mutex (`sqlite3_db_mutex`).
+    /// May be null if SQLite is configured in single-thread or multi-thread
+    /// mode or opened with `OpenFlag::NoMutex`.
+    [[nodiscard]] MutexRef mutex() const noexcept;
+
+    /// Acquire an RAII lock on the connection's internal mutex
+    /// (`sqlite3_db_mutex`).
+    [[nodiscard]] MutexLock lock() const noexcept;
     [[nodiscard]] bool is_readonly(
         std::string_view schema = "main") const noexcept;
 
@@ -896,6 +1040,41 @@ class SQLITEX_EXPORT Database {
     /// Low-level VFS file control escape hatch (sqlite3_file_control).
     /// Returns the raw SQLite result code (SQLITE_OK, SQLITE_NOTFOUND, etc.).
     int file_control(std::string_view schema, int op, void* arg);
+    int file_control(std::string_view schema, FileControlOp op, void* arg);
+
+    /// Typed sqlite3_file_control helpers.
+    [[nodiscard]] std::string file_control_vfs_name(
+        std::string_view schema = "main") const;
+    void file_control_size_hint(int64_t size, std::string_view schema = "main");
+    void file_control_chunk_size(int chunk_size,
+                                 std::string_view schema = "main");
+    [[nodiscard]] bool file_control_persist_wal(
+        std::optional<bool> enable = std::nullopt,
+        std::string_view schema = "main");
+    [[nodiscard]] bool file_control_powersafe_overwrite(
+        std::optional<bool> enable = std::nullopt,
+        std::string_view schema = "main");
+    [[nodiscard]] bool file_control_has_moved(
+        std::string_view schema = "main") const;
+    [[nodiscard]] uint32_t file_control_data_version(
+        std::string_view schema = "main") const;
+    [[nodiscard]] int64_t file_control_mmap_size(
+        int64_t size = -1, std::string_view schema = "main");
+    [[nodiscard]] int file_control_lockstate(
+        std::string_view schema = "main") const;
+    [[nodiscard]] int file_control_last_errno(
+        std::string_view schema = "main") const;
+    [[nodiscard]] sqlite3_file* file_control_file_pointer(
+        std::string_view schema = "main") const;
+    [[nodiscard]] sqlite3_vfs* file_control_vfs_pointer(
+        std::string_view schema = "main") const;
+    [[nodiscard]] int file_control_reserve_bytes(
+        int n = -1, std::string_view schema = "main");
+    [[nodiscard]] int64_t file_control_size_limit(
+        int64_t limit = -1, std::string_view schema = "main");
+    [[nodiscard]] int file_control_lock_timeout(
+        int timeout_ms = -1, std::string_view schema = "main");
+    void file_control_reset_cache(std::string_view schema = "main");
 
     private:
     struct HookState;
@@ -906,18 +1085,25 @@ class SQLITEX_EXPORT Database {
     struct SQLITEX_EXPORT Deleter {
         void operator()(sqlite3* db) noexcept;
     };
+    // Declare vfs_keepalive_ BEFORE hooks_ and db_holder_ so any custom VFS
+    // outlives sqlite3_close_v2().
     // Declare hooks_ BEFORE db_holder_ so hooks remain alive while
     // sqlite3_close_v2() runs (e.g., for SQLITE_TRACE_CLOSE callbacks).
     // Declare stmt_cache_ AFTER db_holder_ so cached statements are finalized
     // before sqlite3_close_v2() runs on destruction.
+    std::shared_ptr<void> vfs_keepalive_{};
     std::unique_ptr<HookState, HookStateDeleter> hooks_{};
+    std::shared_ptr<detail::DbLifetime> lifetime_{};
     std::unique_ptr<sqlite3, Deleter> db_holder_{};
     StatementCache stmt_cache_{};
 
     HookState& ensure_hooks();
     StatementCache& ensure_statement_cache();
+    int restore_persistent_authorizer() noexcept;
+    const AuthorizerCallback* persistent_authorizer() const noexcept;
 
     friend struct detail::PolicyAccess;
+    friend struct detail::DatabaseAccess;
     /// Innermost active ScopedPolicy; guards must not outlive the connection.
     ScopedPolicy* policy_ = nullptr;
 };

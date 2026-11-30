@@ -198,13 +198,22 @@ class SQLITEX_EXPORT Statement {
         return bind_static(index, to_const_bytes(blob));
     }
 
-    /// Bind 64-bit sized BLOB or text with optional custom destructor.
-    /// If destructor is nullptr, SQLite makes a transient copy.
+    /// Bind 64-bit sized BLOB or text with explicit copy mode
+    /// (Transient copies; Static avoids copying when caller guarantees
+    /// lifetime). For the raw destructor overloads, `nullptr` defaults to
+    /// SQLITE_TRANSIENT (copying) to prevent accidental dangling references;
+    /// use CopyMode::Static for static borrowing. For bind_text64, `encoding`
+    /// must be Utf8, Utf16, Utf16Le, or Utf16Be.
     Statement& bind_blob64(int index, std::span<const std::byte> blob,
-                           void (*destructor)(void*) = nullptr);
+                           CopyMode mode = CopyMode::Transient);
+    Statement& bind_blob64(int index, std::span<const std::byte> blob,
+                           void (*destructor)(void*));
+
     Statement& bind_text64(int index, std::string_view text,
-                           unsigned char encoding = SQLITE_UTF8,
-                           void (*destructor)(void*) = nullptr);
+                           TextEncoding encoding = TextEncoding::Utf8,
+                           CopyMode mode = CopyMode::Transient);
+    Statement& bind_text64(int index, std::string_view text,
+                           TextEncoding encoding, void (*destructor)(void*));
 
     /// Bind an opaque pointer (sqlite3_bind_pointer).
     /// `type_name` must be a static string literal.
@@ -228,6 +237,8 @@ class SQLITEX_EXPORT Statement {
     /// Bind an array to a carray() table-valued function parameter
     /// (sqlite3_carray_bind / sqlite3_carray_bind_v2).
     Statement& bind_carray(int index, void* data, int count, CArrayType type,
+                           CopyMode mode);
+    Statement& bind_carray(int index, void* data, int count, CArrayType type,
                            void (*destructor)(void*) = nullptr);
     Statement& bind_carray_v2(int index, void* data, int count, CArrayType type,
                               void (*destructor)(void*), void* del_arg);
@@ -236,6 +247,10 @@ class SQLITEX_EXPORT Statement {
     Statement& bind_carray(int index, std::span<const double> values);
     Statement& bind_carray(int index, std::span<const std::string> values);
     Statement& bind_carray(int index, std::span<const std::string_view> values);
+    Statement& bind_carray(int index,
+                           std::span<const std::span<const std::byte>> values);
+    Statement& bind_carray(int index,
+                           std::span<const std::vector<std::byte>> values);
 
     /// Bind by named parameter. Accepts any Bindable type.
     template <Bindable T>

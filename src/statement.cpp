@@ -7,6 +7,15 @@
 
 #include <sqlite3.h>
 
+#if defined(_WIN32) || defined(__RTP__) || defined(_WRS_KERNEL)
+struct iovec {
+    void* iov_base;
+    std::size_t iov_len;
+};
+#else
+#include <sys/uio.h>
+#endif
+
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -129,6 +138,40 @@ Statement& Statement::bind_static(int index, std::span<const std::byte> blob) {
     return *this;
 }
 
+namespace {
+
+sqlite3_destructor_type to_sqlite_destructor(CopyMode mode) noexcept {
+    return mode == CopyMode::Static ? SQLITE_STATIC : SQLITE_TRANSIENT;
+}
+
+void validate_text64_encoding(TextEncoding encoding) {
+    switch (encoding) {
+    case TextEncoding::Utf8:
+    case TextEncoding::Utf16:
+    case TextEncoding::Utf16Le:
+    case TextEncoding::Utf16Be:
+        return;
+    case TextEncoding::Utf16Aligned:
+    case TextEncoding::Utf8Zt:
+    default:
+        throw MisuseError(
+            ErrorCode::Misuse,
+            "Statement::bind_text64(): encoding must be Utf8, Utf16, Utf16Le, "
+            "or Utf16Be");
+    }
+}
+
+} // anonymous namespace
+
+Statement& Statement::bind_blob64(int index, std::span<const std::byte> blob,
+                                  CopyMode mode) {
+    throw_on_error(sqlite3_bind_blob64(stmt_, index, blob.data(),
+                                       static_cast<sqlite3_uint64>(blob.size()),
+                                       to_sqlite_destructor(mode)),
+                   db_->handle());
+    return *this;
+}
+
 Statement& Statement::bind_blob64(int index, std::span<const std::byte> blob,
                                   void (*destructor)(void*)) {
     throw_on_error(
@@ -140,12 +183,25 @@ Statement& Statement::bind_blob64(int index, std::span<const std::byte> blob,
 }
 
 Statement& Statement::bind_text64(int index, std::string_view text,
-                                  unsigned char encoding,
+                                  TextEncoding encoding, CopyMode mode) {
+    validate_text64_encoding(encoding);
+    throw_on_error(sqlite3_bind_text64(stmt_, index, text.data(),
+                                       static_cast<sqlite3_uint64>(text.size()),
+                                       to_sqlite_destructor(mode),
+                                       static_cast<unsigned char>(encoding)),
+                   db_->handle());
+    return *this;
+}
+
+Statement& Statement::bind_text64(int index, std::string_view text,
+                                  TextEncoding encoding,
                                   void (*destructor)(void*)) {
+    validate_text64_encoding(encoding);
     throw_on_error(
-        sqlite3_bind_text64(
-            stmt_, index, text.data(), static_cast<sqlite3_uint64>(text.size()),
-            destructor ? destructor : SQLITE_TRANSIENT, encoding),
+        sqlite3_bind_text64(stmt_, index, text.data(),
+                            static_cast<sqlite3_uint64>(text.size()),
+                            destructor ? destructor : SQLITE_TRANSIENT,
+                            static_cast<unsigned char>(encoding)),
         db_->handle());
     return *this;
 }
@@ -168,6 +224,11 @@ Statement& Statement::bind_value(int index, const ProtectedValue& val) {
     throw_on_error(sqlite3_bind_value(stmt_, index, val.handle()),
                    db_->handle());
     return *this;
+}
+
+Statement& Statement::bind_carray(int index, void* data, int count,
+                                  CArrayType type, CopyMode mode) {
+    return bind_carray(index, data, count, type, to_sqlite_destructor(mode));
 }
 
 Statement& Statement::bind_carray(int index, void* data, int count,
@@ -245,6 +306,48 @@ Statement& Statement::bind_carray(int index,
     }
     return bind_carray(index, ptrs.data(), static_cast<int>(ptrs.size()),
                        CArrayType::Text, SQLITE_TRANSIENT);
+}
+
+Statement& Statement::bind_carray(
+    int index, std::span<const std::span<const std::byte>> values) {
+    if (values.empty()) {
+        return bind_carray(index, nullptr, 0, CArrayType::Blob, SQLITE_STATIC);
+    }
+    static unsigned char kEmptyBlobSentinel = 0;
+    std::vector<iovec> iovs;
+    iovs.reserve(values.size());
+    for (auto blob : values) {
+        iovec entry{};
+        entry.iov_base =
+            blob.empty()
+                ? static_cast<void*>(&kEmptyBlobSentinel)
+                : const_cast<void*>(static_cast<const void*>(blob.data()));
+        entry.iov_len = blob.size();
+        iovs.push_back(entry);
+    }
+    return bind_carray(index, iovs.data(), static_cast<int>(iovs.size()),
+                       CArrayType::Blob, SQLITE_TRANSIENT);
+}
+
+Statement& Statement::bind_carray(
+    int index, std::span<const std::vector<std::byte>> values) {
+    if (values.empty()) {
+        return bind_carray(index, nullptr, 0, CArrayType::Blob, SQLITE_STATIC);
+    }
+    static unsigned char kEmptyBlobSentinel = 0;
+    std::vector<iovec> iovs;
+    iovs.reserve(values.size());
+    for (const auto& blob : values) {
+        iovec entry{};
+        entry.iov_base =
+            blob.empty()
+                ? static_cast<void*>(&kEmptyBlobSentinel)
+                : const_cast<void*>(static_cast<const void*>(blob.data()));
+        entry.iov_len = blob.size();
+        iovs.push_back(entry);
+    }
+    return bind_carray(index, iovs.data(), static_cast<int>(iovs.size()),
+                       CArrayType::Blob, SQLITE_TRANSIENT);
 }
 
 // ============================================================================

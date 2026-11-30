@@ -476,5 +476,294 @@ TEST(VirtualTableTest, ReadOnlyRejectsWrite) {
     EXPECT_THROW(db.execute("INSERT INTO t (id, name) VALUES (1, 'x')"), Error);
 }
 
+// ============================================================================
+// VirtualTable fixes & v3/v4 enhancements
+// ============================================================================
+
+class EnhancedVTab : public VirtualTable {
+    public:
+    struct Shared {
+        int destroyed_count = 0;
+        bool saw_rhs_ref = false;
+        bool saw_high_col_used = false;
+        bool saw_integrity = false;
+        bool fail_integrity = false;
+        bool saw_update_raw = false;
+        bool saw_overloaded_fn = false;
+    };
+
+    explicit EnhancedVTab(std::shared_ptr<Shared> shared)
+        : shared_(std::move(shared)) {
+    }
+
+    ~EnhancedVTab() override {
+        if (shared_) {
+            ++shared_->destroyed_count;
+        }
+    }
+
+    int create(sqlite3* db, std::span<const std::string_view>) override {
+        return sqlite3_declare_vtab(db, "CREATE TABLE x(a INTEGER, b TEXT)");
+    }
+
+    int best_index(IndexInfo info) override {
+        // Exercise col_used() for high column indices (>= 64) without UB shift
+        (void)info.col_used(0);
+        (void)info.col_used(64);
+        (void)info.col_used(128);
+        shared_->saw_high_col_used = true;
+
+        for (int i = 0; i < info.num_constraints(); ++i) {
+            auto c = info.constraint(i);
+            if (c.usable && c.op == IndexInfo::Op::Eq) {
+                if (auto rhs = info.rhs_value_ref(i); rhs.has_value()) {
+                    if (rhs->as_int64() == 42) {
+                        shared_->saw_rhs_ref = true;
+                    }
+                }
+            }
+        }
+        info.set_idx_num(0);
+        info.set_estimated_cost(1.0);
+        info.set_estimated_rows(1);
+        return SQLITE_OK;
+    }
+
+    int open(std::unique_ptr<Cursor>& cursor) override;
+
+    int update_raw(std::span<const ValueRef> argv, int64_t* p_rowid) override {
+        shared_->saw_update_raw = true;
+        if (argv.size() >= 3 && argv[2].as_int64() < 0) {
+            set_error_message("negative id rejected");
+            return SQLITE_CONSTRAINT;
+        }
+        if (argv.size() >= 4) {
+            rows_.emplace_back(argv[2].as_int64(),
+                               std::string(argv[3].as_text()));
+            *p_rowid = static_cast<int64_t>(rows_.size());
+        }
+        return SQLITE_OK;
+    }
+
+    int integrity(std::string_view /*schema*/, std::string_view /*tab*/,
+                  int /*flags*/,
+                  std::optional<std::string>& error_out) override {
+        shared_->saw_integrity = true;
+        if (shared_->fail_integrity) {
+            error_out = "synthetic integrity failure";
+        }
+        return SQLITE_OK;
+    }
+
+    std::optional<VtabOverloadedFunction> find_function_cpp(
+        int argc, std::string_view name) override {
+        if (name == "custom_match" && argc == 2) {
+            auto s = shared_;
+            return VtabOverloadedFunction{
+                1, [s](FunctionContext& ctx, std::span<const ValueRef> args) {
+                    s->saw_overloaded_fn = true;
+                    ctx.set_result(
+                        args[0].as_int64() == args[1].as_int64() ? 1 : 0);
+                }};
+        }
+        return std::nullopt;
+    }
+
+    private:
+    class RawCursor : public Cursor {
+        public:
+        explicit RawCursor(
+            const std::vector<std::pair<int64_t, std::string>>& r)
+            : rows_(r) {
+        }
+        int filter(int, const char*, std::span<const Value>) override {
+            pos_ = 0;
+            return SQLITE_OK;
+        }
+        int next() override {
+            ++pos_;
+            return SQLITE_OK;
+        }
+        bool eof() override {
+            return pos_ >= rows_.size();
+        }
+        Value column(int) override {
+            return Value();
+        }
+        int column_raw(FunctionContext& ctx, int i) override {
+            if (i == 0) {
+                ctx.set_result(rows_[pos_].first);
+            } else {
+                ctx.set_result(rows_[pos_].second);
+            }
+            return SQLITE_OK;
+        }
+        int64_t rowid() override {
+            return static_cast<int64_t>(pos_ + 1);
+        }
+
+        private:
+        const std::vector<std::pair<int64_t, std::string>>& rows_;
+        std::size_t pos_ = 0;
+    };
+
+    std::shared_ptr<Shared> shared_;
+    std::vector<std::pair<int64_t, std::string>> rows_ = {{42, "answer"}};
+};
+
+int EnhancedVTab::open(std::unique_ptr<Cursor>& cursor) {
+    cursor = std::make_unique<RawCursor>(rows_);
+    return SQLITE_OK;
+}
+
+TEST(VirtualTableTest, DestroyCleanupIntegrityOverloadRawAndErrorMessage) {
+    auto shared = std::make_shared<EnhancedVTab::Shared>();
+    Database db(":memory:");
+
+    ModuleOptions opts;
+    opts.support_integrity = true;
+
+    [[maybe_unused]] auto reg = db.create_module(
+        "enh", [shared]() { return std::make_unique<EnhancedVTab>(shared); },
+        opts);
+
+    db.execute("CREATE VIRTUAL TABLE ev USING enh;");
+
+    // column_raw + rhs_value_ref + col_used(>=64)
+    auto rows = db.query("SELECT a, b FROM ev WHERE a = 42;");
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0].as_int64(), 42);
+    EXPECT_EQ(rows[0][1].get_text(), "answer");
+    EXPECT_TRUE(shared->saw_high_col_used);
+    EXPECT_TRUE(shared->saw_rhs_ref);
+
+    // update_raw + set_error_message
+    db.execute("INSERT INTO ev (a, b) VALUES (7, 'seven');");
+    EXPECT_TRUE(shared->saw_update_raw);
+    try {
+        db.execute("INSERT INTO ev (a, b) VALUES (-1, 'bad');");
+        FAIL() << "Expected Error";
+    } catch (const Error& e) {
+        EXPECT_NE(std::string(e.what()).find("negative id rejected"),
+                  std::string::npos);
+    }
+
+    // find_function_cpp overload
+    db.create_function("custom_match", 2,
+                       [](FunctionContext& ctx, std::span<const Value>) {
+                           ctx.set_result(0);
+                       });
+    auto m = db.query_value<int64_t>(
+        "SELECT COUNT(*) FROM ev WHERE custom_match(a, 42);");
+    EXPECT_EQ(m, 1);
+    EXPECT_TRUE(shared->saw_overloaded_fn);
+
+    // v4 xIntegrity via PRAGMA integrity_check
+    auto ok_ic = db.query_value<std::string>("PRAGMA integrity_check;");
+    EXPECT_EQ(ok_ic, "ok");
+    EXPECT_TRUE(shared->saw_integrity);
+
+    shared->fail_integrity = true;
+    auto bad_ic = db.query_value<std::string>("PRAGMA integrity_check;");
+    ASSERT_TRUE(bad_ic.has_value());
+    EXPECT_NE(bad_ic->find("synthetic integrity failure"), std::string::npos);
+
+    // DROP TABLE exercises xDestroy_shim — must destroy VirtualTable once
+    // without leaking.
+    EXPECT_EQ(shared->destroyed_count, 0);
+    db.execute("DROP TABLE ev;");
+    EXPECT_EQ(shared->destroyed_count, 1);
+}
+
+TEST(VirtualTableTest, EponymousOnlyModuleOptions) {
+    auto shared = std::make_shared<EnhancedVTab::Shared>();
+    Database db(":memory:");
+
+    ModuleOptions opts;
+    opts.eponymous_only = true;
+    opts.read_only = true;
+
+    [[maybe_unused]] auto reg = db.create_module(
+        "ep_only",
+        [shared]() { return std::make_unique<EnhancedVTab>(shared); }, opts);
+
+    // Queryable directly as an eponymous table-valued function
+    auto val = db.query_value<std::string>("SELECT b FROM ep_only;");
+    EXPECT_EQ(val, "answer");
+
+    // CREATE VIRTUAL TABLE must fail for eponymous_only modules (xCreate ==
+    // null)
+    EXPECT_THROW(db.execute("CREATE VIRTUAL TABLE nope USING ep_only;"), Error);
+}
+
+TEST(VirtualTableTest, ModuleRegistrationLifetimeAndBoundedOverloads) {
+    // 1. Live ModuleRegistration blocks try_close / close_strict with Busy.
+    {
+        auto shared = std::make_shared<EnhancedVTab::Shared>();
+        Database db(":memory:");
+        {
+            auto reg = db.create_module("life_mod", [shared]() {
+                return std::make_unique<EnhancedVTab>(shared);
+            });
+            auto res = db.try_close();
+            ASSERT_FALSE(res.has_value());
+            EXPECT_EQ(res.error().error_code(), ErrorCode::Busy);
+            EXPECT_THROW(db.close_strict(), BusyError);
+        }
+        EXPECT_NO_THROW(db.close_strict());
+        EXPECT_FALSE(static_cast<bool>(db));
+    }
+
+    // 2. Database destroyed before ModuleRegistration tears down safely
+    //    without UAF.
+    {
+        auto shared = std::make_shared<EnhancedVTab::Shared>();
+        std::unique_ptr<ModuleRegistration> lingering;
+        {
+            Database db(":memory:");
+            lingering = std::make_unique<ModuleRegistration>(db.create_module(
+                "life_mod2",
+                [shared]() { return std::make_unique<EnhancedVTab>(shared); }));
+            db.execute("CREATE VIRTUAL TABLE lm USING life_mod2;");
+            EXPECT_EQ(db.query_value<std::string>("SELECT b FROM lm;"),
+                      "answer");
+        }
+        EXPECT_FALSE(static_cast<bool>(*lingering));
+        EXPECT_NO_THROW(lingering.reset());
+    }
+
+    // 3. Repeated prepares invoking find_function_cpp with mixed-case names
+    //    reuse slots in-place without unbounded growth and keep earlier
+    //    prepared statements valid.
+    {
+        auto shared = std::make_shared<EnhancedVTab::Shared>();
+        Database db(":memory:");
+        [[maybe_unused]] auto reg = db.create_module(
+            "overload_mod",
+            [shared]() { return std::make_unique<EnhancedVTab>(shared); });
+        db.execute("CREATE VIRTUAL TABLE om USING overload_mod;");
+        db.create_function("custom_match", 2,
+                           [](FunctionContext& ctx, std::span<const Value>) {
+                               ctx.set_result(int64_t{0});
+                           });
+
+        // Hold an early prepared statement while compiling many more with
+        // varying ASCII case to verify in-place slot stability.
+        auto early =
+            db.prepare("SELECT COUNT(*) FROM om WHERE custom_match(a, 42);");
+        for (int i = 0; i < 64; ++i) {
+            const char* sql = (i % 2 == 0) ? "SELECT COUNT(*) FROM om WHERE "
+                                             "CUSTOM_MATCH(a, 42);"
+                                           : "SELECT COUNT(*) FROM om WHERE "
+                                             "CuStOm_MaTcH(a, 42);";
+            auto stmt = db.prepare(sql);
+            ASSERT_TRUE(stmt.step());
+            EXPECT_EQ(stmt.column_int64(0), 1);
+        }
+        ASSERT_TRUE(early.step());
+        EXPECT_EQ(early.column_int64(0), 1);
+    }
+}
+
 } // namespace
 } // namespace sqlitex

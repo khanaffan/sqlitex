@@ -52,6 +52,9 @@ class SQLITEX_EXPORT Rebaser {
     /// Stream-rebase a changeset from an input callback to an output callback.
     void rebase_stream(StreamInputFunc input, StreamOutputFunc output);
 
+    /// Stream-rebase a changeset from an std::istream to an std::ostream.
+    void rebase_stream(std::istream& is, std::ostream& os);
+
     private:
     sqlite3_rebaser* rebaser_ = nullptr;
 };
