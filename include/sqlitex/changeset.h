@@ -75,6 +75,11 @@ using ApplyFlags = Flags<ApplyFlag>;
 // Changeset — value type wrapping a binary changeset blob
 // ============================================================================
 
+/// Binary row changes for one or more tables.
+///
+/// Applying a changeset requires each target table to have the same name,
+/// column count, and PRIMARY KEY columns as the source table. Other schema
+/// differences may surface as conflicts or SQLite errors during apply.
 class SQLITEX_EXPORT Changeset {
     public:
     Changeset() noexcept = default;
@@ -214,6 +219,11 @@ class SQLITEX_EXPORT Changeset {
 // Patchset — distinct type for patchset blobs
 // ============================================================================
 
+/// Compact changeset representation with reduced conflict detection.
+///
+/// Patchsets omit original non-PRIMARY KEY values for DELETE changes and
+/// original values for UPDATE changes, so data conflicts detectable with a
+/// Changeset may not be reported when applying a Patchset.
 class SQLITEX_EXPORT Patchset {
     public:
     Patchset() noexcept = default;

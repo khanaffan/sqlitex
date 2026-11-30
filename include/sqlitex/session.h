@@ -32,11 +32,21 @@ enum class SessionObjectConfig : int {
     RowId = SQLITE_SESSION_OBJCONFIG_ROWID,
 };
 
+/// Records row changes made through one Database connection to one schema.
+///
+/// SQLite sessions only track tables with an explicitly declared PRIMARY KEY.
+/// Virtual tables and rows containing NULL in any PRIMARY KEY column are
+/// ignored. Schema changes are not recorded.
+///
+/// Multiple changes to the same row are coalesced when a changeset or patchset
+/// is extracted. For example, inserting and then deleting a row produces no
+/// change.
 class SQLITEX_EXPORT Session {
     public:
     /// Create a session attached to a database.
     /// @param db      Database connection
     /// @param db_name Database name (typically "main")
+    /// @note `db` must outlive this Session.
     explicit Session(Database& db, std::string_view db_name = "main");
 
     ~Session();
@@ -68,10 +78,15 @@ class SQLITEX_EXPORT Session {
 
     // === Table Attachment ===
 
-    /// Attach a table to track. Pass empty to attach all tables.
+    /// Attach a table to track. Pass empty to attach all eligible tables,
+    /// including eligible tables created later.
+    ///
+    /// SQLite does not report an error if the named table does not exist or
+    /// has no declared PRIMARY KEY; no changes are recorded in either case.
     void attach(std::string_view table_name = {});
 
-    /// Attach all tables for change tracking.
+    /// Attach all eligible tables for change tracking, including eligible
+    /// tables created later. See attach() for SQLite's table restrictions.
     void attach_all();
 
     /// Set a table filter callback. The callback is invoked the first time
@@ -80,14 +95,20 @@ class SQLITEX_EXPORT Session {
 
     // === Changeset / Patchset Extraction ===
 
-    /// Extract the accumulated changeset.
+    /// Extract the accumulated changeset without resetting the session.
     [[nodiscard]] Changeset changeset();
 
-    /// Extract the accumulated patchset.
+    /// Extract the accumulated patchset without resetting the session.
+    /// Patchsets are smaller but provide less conflict information than
+    /// changesets.
     [[nodiscard]] Patchset patchset();
 
     /// Compute a diff of a single table against another attached database
     /// on the same connection, and return the accumulated changeset.
+    /// The two tables must have matching names, columns in the same order, and
+    /// the same PRIMARY KEY definition. If the table is absent from this
+    /// Session's schema or has no PRIMARY KEY, no diff is produced.
+    /// The diff is appended to changes already recorded by this Session.
     [[nodiscard]] Changeset diff(std::string_view table_name,
                                  std::string_view from_db = "main");
 
