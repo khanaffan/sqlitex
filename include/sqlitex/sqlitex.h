@@ -37,6 +37,7 @@
 
 // Custom SQL functions, virtual tables, FTS5, and R-Tree
 #include "sqlitex/function.h"
+#include "sqlitex/uuid.h"
 #include "sqlitex/virtual_table.h"
 #include "sqlitex/fts5.h"
 #include "sqlitex/rtree.h"

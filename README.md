@@ -45,6 +45,9 @@ cloud-backed storage.
   `Database::prepare_cached()` with RAII `CachedStatement` leases (auto-reset
   and binding cleanup on drop), mutex synchronization, re-entrant checkout
   support, and automatic `ScopedPolicy` bypass.
+- **Portable UUID Primary Keys** — UUIDv4 and UUIDv7 generation, strict
+  canonical text/binary conversion, and explicitly registered SQL functions
+  for `TEXT` or 16-byte `BLOB` primary-key defaults.
 - **Complete CloudSQLite Support** — wraps `blockcachevfs.h` (`Bcvfs`,
   `PrefetchHandle`), `bcvutil.h` (`BcvClient`), and `bcvmodule.h`
   (`BcvContainer`, `BcvJob`, `BcvRequest`), plus builds the `blockcachevfsd`
@@ -76,6 +79,50 @@ int main() {
     }
 }
 ```
+
+## UUID Primary Keys
+
+UUID generation and conversion are available from C++ without platform UUID
+libraries:
+
+```cpp
+auto id = sqlitex::uuid_v7();              // std::array<std::byte, 16>
+auto text = sqlitex::uuid_to_string(id);   // canonical lowercase text
+auto parsed = sqlitex::uuid_from_string(text);
+```
+
+Register the SQL functions on each connection that uses them:
+
+```cpp
+sqlitex::Database db(":memory:");
+sqlitex::register_uuid_functions(db);
+
+db.execute(R"(
+    CREATE TABLE binary_items (
+        id BLOB NOT NULL PRIMARY KEY DEFAULT (uuid_blob(uuid_v7()))
+            CHECK (typeof(id) = 'blob' AND length(id) = 16),
+        name TEXT NOT NULL
+    );
+    CREATE TABLE text_items (
+        id TEXT NOT NULL PRIMARY KEY DEFAULT (uuid())
+            CHECK (typeof(id) = 'text' AND length(id) = 36),
+        name TEXT NOT NULL
+    )
+)");
+```
+
+The registered functions are `uuid()` (UUIDv4 text), `uuid_v7()` (UUIDv7
+text), `uuid_blob(x)`, and `uuid_str(x)`. Conversions accept canonical
+36-character UUID text or a 16-byte BLOB; malformed non-NULL input is an SQL
+error. SQLite has no UUID storage class, so schemas should enforce storage type,
+length, `NOT NULL`, and uniqueness explicitly.
+
+UUIDv7 improves timestamp locality but exposes its millisecond timestamp and is
+not guaranteed to be strictly ordered for values generated within one
+millisecond or after clock rollback. Generation uses SQLite's PRNG; UUIDs are
+probabilistically unique identifiers, not a substitute for cryptographic
+tokens. Any other process writing through a schema with UUID defaults must
+register equivalent functions on its connection.
 
 ## Requirements
 
@@ -210,6 +257,7 @@ include/sqlitex/
   blobio.h               Incremental BLOB I/O
   policy.h               ScopedPolicy authorizer & connection hardening guard
   function.h             Scalar, raw, aggregate, and window SQL functions
+  uuid.h                 UUIDv4/v7 generation, conversion & SQL registration
   virtual_table.h        VirtualTable, Cursor, IndexInfo, VtabInIterator
   fts5.h                 FTS5 custom tokenizers & auxiliary functions
   rtree.h                R-Tree geometry & scored query callbacks

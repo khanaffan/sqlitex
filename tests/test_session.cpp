@@ -484,6 +484,7 @@ TEST_F(SessionTest, QueryStateAddDiffAndClearTableFilter) {
             "quantity INTEGER DEFAULT 0)");
         ref.execute("INSERT INTO items VALUES (1, 'Widget', 10)");
     }
+
     db_.execute("ATTACH DATABASE '" + std::string(ref_file.path()) +
                 "' AS diff_ref");
 
@@ -492,6 +493,39 @@ TEST_F(SessionTest, QueryStateAddDiffAndClearTableFilter) {
     diff_sess.add_diff("items", "diff_ref");
     EXPECT_FALSE(diff_sess.is_empty());
     EXPECT_FALSE(diff_sess.changeset().empty());
+}
+
+TEST_F(SessionTest, UuidBlobPrimaryKeyRoundTripsThroughChangeset) {
+    Database source(":memory:");
+    Database target(":memory:");
+    register_uuid_functions(source);
+
+    constexpr std::string_view schema = R"(
+        CREATE TABLE items (
+            id BLOB NOT NULL PRIMARY KEY DEFAULT (uuid_blob(uuid_v7()))
+                CHECK (typeof(id) = 'blob' AND length(id) = 16),
+            value TEXT NOT NULL
+        )
+    )";
+    source.execute(schema);
+    target.execute(schema);
+
+    Session session(source);
+    session.attach("items");
+    auto const id = source.query_value<std::vector<std::byte>>(
+        "INSERT INTO items(value) VALUES ('replicated') RETURNING id");
+    ASSERT_TRUE(id.has_value());
+
+    auto changeset = session.changeset();
+    ASSERT_FALSE(changeset.empty());
+    changeset.apply(target, [](ConflictType, const ChangesetIterator&) {
+        return ChangesetAction::Abort;
+    });
+
+    auto const rows = target.query("SELECT id, value FROM items");
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0][0].get_blob(), *id);
+    EXPECT_EQ(rows[0][1].get_text(), "replicated");
 }
 
 TEST_F(SessionTest, ThrowingTableFilterFailsExtractionConsistently) {

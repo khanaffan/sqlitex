@@ -102,15 +102,28 @@ jobs:
           cat > consumer-src/main.cpp << 'EOF'
           #include <sqlitex/sqlitex.h>
           #include <string>
+          #include <vector>
 
           int main() {
               sqlitex::Database db(":memory:");
+              sqlitex::register_uuid_functions(db);
               db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)");
+              db.execute(
+                  "CREATE TABLE uuid_t("
+                  "id BLOB NOT NULL PRIMARY KEY DEFAULT (uuid_blob(uuid_v7())),"
+                  "name TEXT)");
               db.statement_cache().execute("INSERT INTO t VALUES (?, ?)", 1, "ok");
+              db.execute("INSERT INTO uuid_t(name) VALUES ('uuid-ok')");
               auto val = db.statement_cache().query_value<std::string>(
                   "SELECT name FROM t WHERE id = ?", 1);
               if (!val || *val != "ok") {
                   return 1;
+              }
+              auto uuid = db.query_value<std::vector<std::byte>>(
+                  "SELECT id FROM uuid_t");
+              if (!uuid || uuid->size() != 16 ||
+                  sqlitex::uuid_to_string(*uuid).size() != 36) {
+                  return 4;
               }
               {
                   sqlitex::ScopedPolicy policy(db);

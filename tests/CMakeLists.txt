@@ -14,6 +14,7 @@ set(TEST_SOURCES
     test_statement_cache.cpp
     test_statement_value_vtab.cpp
     test_function.cpp
+    test_uuid.cpp
     test_virtual_table.cpp
     test_extensions_fts5_rtree.cpp
     test_blobio.cpp
