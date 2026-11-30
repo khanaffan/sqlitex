@@ -1054,6 +1054,8 @@ class SQLITEX_EXPORT Database {
     [[nodiscard]] bool file_control_powersafe_overwrite(
         std::optional<bool> enable = std::nullopt,
         std::string_view schema = "main");
+    /// Report whether the database file moved. Returns false when the active
+    /// VFS does not implement SQLITE_FCNTL_HAS_MOVED.
     [[nodiscard]] bool file_control_has_moved(
         std::string_view schema = "main") const;
     [[nodiscard]] uint32_t file_control_data_version(

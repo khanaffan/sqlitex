@@ -1824,6 +1824,9 @@ bool Database::file_control_has_moved(std::string_view schema) const {
     const char* z_schema = schema.empty() ? nullptr : schema_str.c_str();
     int rc = sqlite3_file_control(const_cast<sqlite3*>(db_holder_.get()),
                                   z_schema, SQLITE_FCNTL_HAS_MOVED, &moved);
+    if (rc == SQLITE_NOTFOUND) {
+        return false;
+    }
     throw_on_error(rc, db_holder_.get());
     return moved != 0;
 }
