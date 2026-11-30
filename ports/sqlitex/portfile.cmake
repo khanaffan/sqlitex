@@ -2,7 +2,7 @@ vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO khanaffan/sqlitex
     REF "v${VERSION}"
-    SHA512 0 # Update after publishing tag v${VERSION}
+    SHA512 55e2ec3f810b99a15b440f47db70c4a10d01b7014f347a0cedb3c7621f533ba74f4f308846b64bddf98442a62729832602818aa094c68b33c41a04695a819622
     HEAD_REF main
 )
 
