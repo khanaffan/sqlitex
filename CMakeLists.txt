@@ -116,6 +116,7 @@ set(SQLITEX_SOURCES
     src/database.cpp
     src/statement.cpp
     src/statement_cache.cpp
+    src/async_query.cpp
     src/function.cpp
     src/uuid.cpp
     src/backup.cpp
@@ -151,6 +152,7 @@ set(SQLITEX_HEADERS
     include/sqlitex/database.h
     include/sqlitex/statement.h
     include/sqlitex/statement_cache.h
+    include/sqlitex/async_query.h
     include/sqlitex/function.h
     include/sqlitex/uuid.h
     include/sqlitex/backup.h

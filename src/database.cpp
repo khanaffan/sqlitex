@@ -14,6 +14,10 @@
 #include <string>
 #include <utility>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 namespace sqlitex {
 
 // ============================================================================
@@ -494,7 +498,10 @@ Database::Database(Database&& other) noexcept
       hooks_(std::move(other.hooks_)),
       lifetime_(std::move(other.lifetime_)),
       db_holder_(std::move(other.db_holder_)),
-      stmt_cache_(std::move(other.stmt_cache_)) {
+      stmt_cache_(std::move(other.stmt_cache_)),
+      open_path_(std::move(other.open_path_)),
+      open_vfs_(std::move(other.open_vfs_)),
+      open_flags_(std::exchange(other.open_flags_, OpenFlags{})) {
     assert(other.policy_ == nullptr &&
            "Database moved while a ScopedPolicy is active");
     if (hooks_) {
@@ -515,6 +522,9 @@ Database& Database::operator=(Database&& other) noexcept {
         lifetime_ = std::move(other.lifetime_);
         db_holder_ = std::move(other.db_holder_);
         stmt_cache_ = std::move(other.stmt_cache_);
+        open_path_ = std::move(other.open_path_);
+        open_vfs_ = std::move(other.open_vfs_);
+        open_flags_ = std::exchange(other.open_flags_, OpenFlags{});
         if (hooks_) {
             hooks_->owner = this;
         }
@@ -558,6 +568,9 @@ Expected<Database> Database::try_open(std::string_view path, OpenFlags flags,
     db.vfs_keepalive_ = std::move(vfs_guard);
     db.lifetime_ = std::make_shared<detail::DbLifetime>();
     db.db_holder_.reset(raw);
+    db.open_path_ = std::move(path_str);
+    db.open_vfs_ = std::move(vfs_str);
+    db.open_flags_ = flags;
     (void)db.ensure_statement_cache();
     return db;
 }
@@ -603,6 +616,9 @@ void Database::open(std::string_view path, OpenFlags flags,
     vfs_keepalive_ = std::move(vfs_guard);
     lifetime_ = std::make_shared<detail::DbLifetime>();
     db_holder_.reset(raw);
+    open_path_ = std::move(path_str);
+    open_vfs_ = std::move(vfs_str);
+    open_flags_ = flags;
     (void)ensure_statement_cache();
 }
 
@@ -626,6 +642,9 @@ void Database::close() noexcept {
     db_holder_.reset();
     hooks_.reset();
     vfs_keepalive_.reset();
+    open_path_.clear();
+    open_vfs_.clear();
+    open_flags_ = OpenFlags{};
 }
 
 void Database::close_strict() {
@@ -648,6 +667,9 @@ Expected<void> Database::try_close() noexcept {
         }
         hooks_.reset();
         vfs_keepalive_.reset();
+        open_path_.clear();
+        open_vfs_.clear();
+        open_flags_ = OpenFlags{};
         return {};
     }
     if (lifetime_ && lifetime_->active_count() > 0) {
@@ -674,6 +696,9 @@ Expected<void> Database::try_close() noexcept {
     }
     hooks_.reset();
     vfs_keepalive_.reset();
+    open_path_.clear();
+    open_vfs_.clear();
+    open_flags_ = OpenFlags{};
     return {};
 }
 
@@ -697,12 +722,212 @@ const AuthorizerCallback* Database::persistent_authorizer() const noexcept {
 
 namespace detail {
 
+namespace {
+
+bool is_builtin_os_vfs(std::string_view name) noexcept {
+#ifdef _WIN32
+    return name == "win32" || name == "win32-longpath";
+#else
+    return name == "unix";
+#endif
+}
+
+} // namespace
+
 std::shared_ptr<DbLifetime> DatabaseAccess::lifetime(
     const Database& db) noexcept {
     return db.lifetime_;
 }
 
+Expected<SecondaryTarget> DatabaseAccess::resolve_secondary_target(
+    const Database& db) {
+    sqlite3* raw = const_cast<sqlite3*>(db.handle());
+    if (raw == nullptr) {
+        return std::unexpected(
+            Error(ErrorCode::Misuse,
+                  "Cannot open secondary read-only connection: primary "
+                  "database is closed"));
+    }
+
+    if (db.open_flags_.contains(OpenFlag::Memory)) {
+        return std::unexpected(
+            Error(ErrorCode::Misuse,
+                  "Cannot open secondary read-only connection: in-memory "
+                  "databases are not supported"));
+    }
+    if (db.open_flags_.contains(OpenFlag::Uri) ||
+        db.open_path_.starts_with("file:")) {
+        return std::unexpected(
+            Error(ErrorCode::Misuse,
+                  "Cannot open secondary read-only connection: URI databases "
+                  "are not supported"));
+    }
+    if (db.open_path_.empty() || db.open_path_ == ":memory:") {
+        return std::unexpected(
+            Error(ErrorCode::Misuse,
+                  "Cannot open secondary read-only connection: in-memory or "
+                  "temporary databases are not supported"));
+    }
+    if (!db.open_vfs_.empty() && !is_builtin_os_vfs(db.open_vfs_)) {
+        return std::unexpected(
+            Error(ErrorCode::Misuse,
+                  "Cannot open secondary read-only connection: custom VFS '" +
+                      db.open_vfs_ + "' is not supported"));
+    }
+
+    // Target iDb = 0 via nullptr so set_main_db_name() renames are handled.
+    const char* fname = sqlite3_db_filename(raw, nullptr);
+    if (fname == nullptr || fname[0] == '\0') {
+        return std::unexpected(
+            Error(ErrorCode::Misuse,
+                  "Cannot open secondary read-only connection: primary "
+                  "database is not file-backed"));
+    }
+    if (sqlite3_uri_key(fname, 0) != nullptr) {
+        return std::unexpected(
+            Error(ErrorCode::Misuse,
+                  "Cannot open secondary read-only connection: URI parameters "
+                  "are not supported"));
+    }
+
+    // Index 0 = main, 1 = temp; user ATTACHed schemas start at index 2.
+    if (sqlite3_db_name(raw, 2) != nullptr) {
+        return std::unexpected(
+            Error(ErrorCode::Misuse,
+                  "Cannot open secondary read-only connection: attached "
+                  "databases are not supported"));
+    }
+
+    // Inspect live VFS pointer and VFS name chain to catch post-open
+    // deserialize("main", ...) (memdb) and custom VFSes registered as default.
+    sqlite3_vfs* actual_vfs = nullptr;
+    if (sqlite3_file_control(raw, nullptr, SQLITE_FCNTL_VFS_POINTER,
+                             &actual_vfs) != SQLITE_OK ||
+        actual_vfs == nullptr || actual_vfs->zName == nullptr) {
+        return std::unexpected(
+            Error(ErrorCode::Misuse,
+                  "Cannot open secondary read-only connection: unable to "
+                  "determine primary database VFS"));
+    }
+    std::string_view const vfs_name(actual_vfs->zName);
+    if (detail::is_custom_vfs(actual_vfs) || !is_builtin_os_vfs(vfs_name)) {
+        return std::unexpected(
+            Error(ErrorCode::Misuse,
+                  "Cannot open secondary read-only connection: unsupported "
+                  "VFS '" +
+                      std::string(vfs_name) + "'"));
+    }
+
+    char* vfs_chain = nullptr;
+    if (sqlite3_file_control(raw, nullptr, SQLITE_FCNTL_VFSNAME, &vfs_chain) ==
+            SQLITE_OK &&
+        vfs_chain != nullptr) {
+        std::string chain_str(vfs_chain);
+        sqlite3_free(vfs_chain);
+        if (chain_str != vfs_name) {
+            return std::unexpected(
+                Error(ErrorCode::Misuse,
+                      "Cannot open secondary read-only connection: unsupported "
+                      "VFS stack '" +
+                          chain_str + "'"));
+        }
+    }
+
+    SecondaryTarget target;
+    target.path = fname;
+    target.vfs_name = std::string(vfs_name);
+
+#ifndef _WIN32
+    int has_moved = 0;
+    if (sqlite3_file_control(raw, nullptr, SQLITE_FCNTL_HAS_MOVED,
+                             &has_moved) == SQLITE_OK &&
+        has_moved != 0) {
+        return std::unexpected(
+            Error(ErrorCode::CantOpen,
+                  "Cannot open secondary read-only connection: primary "
+                  "database file has been moved or replaced"));
+    }
+    struct stat st{};
+    if (::stat(fname, &st) != 0) {
+        return std::unexpected(
+            Error(ErrorCode::CantOpen,
+                  "Cannot open secondary read-only connection: cannot stat "
+                  "primary database file"));
+    }
+    target.has_posix_id = true;
+    target.posix_dev = static_cast<uint64_t>(st.st_dev);
+    target.posix_ino = static_cast<uint64_t>(st.st_ino);
+#endif
+
+    return target;
+}
+
+Expected<Database> DatabaseAccess::open_secondary_from_target(
+    const SecondaryTarget& target, const Database* verify_primary,
+    bool require_multithread) {
+    OpenFlags const flags =
+        OpenFlag::ReadOnly | OpenFlag::PrivateCache | OpenFlag::FullMutex;
+    auto res = Database::try_open(target.path, flags, target.vfs_name);
+    if (!res) {
+        return res;
+    }
+
+    if (require_multithread && sqlite3_db_mutex(res->handle()) == nullptr) {
+        return std::unexpected(
+            Error(ErrorCode::Misuse,
+                  "AsyncReadPool requires SQLite multi-thread or serialized "
+                  "threading mode (runtime SingleThread mode detected)"));
+    }
+
+#ifndef _WIN32
+    if (target.has_posix_id) {
+        struct stat st{};
+        if (::stat(target.path.c_str(), &st) != 0 ||
+            static_cast<uint64_t>(st.st_dev) != target.posix_dev ||
+            static_cast<uint64_t>(st.st_ino) != target.posix_ino) {
+            return std::unexpected(
+                Error(ErrorCode::CantOpen,
+                      "Cannot open secondary read-only connection: database "
+                      "file was replaced on disk"));
+        }
+        if (verify_primary != nullptr && verify_primary->handle() != nullptr) {
+            int has_moved = 0;
+            if (sqlite3_file_control(
+                    const_cast<sqlite3*>(verify_primary->handle()), nullptr,
+                    SQLITE_FCNTL_HAS_MOVED, &has_moved) == SQLITE_OK &&
+                has_moved != 0) {
+                return std::unexpected(
+                    Error(ErrorCode::CantOpen,
+                          "Cannot open secondary read-only connection: primary "
+                          "database file was moved or replaced during open"));
+            }
+        }
+    }
+#else
+    (void)verify_primary;
+#endif
+
+    return res;
+}
+
 } // namespace detail
+
+Database Database::open_secondary_readonly() const {
+    auto res = try_open_secondary_readonly();
+    if (!res) {
+        throw_on_error(res.error().extended_code(), res.error().what());
+    }
+    return std::move(*res);
+}
+
+Expected<Database> Database::try_open_secondary_readonly() const {
+    auto target = detail::DatabaseAccess::resolve_secondary_target(*this);
+    if (!target) {
+        return std::unexpected(std::move(target.error()));
+    }
+    return detail::DatabaseAccess::open_secondary_from_target(*target, this,
+                                                              false);
+}
 
 StatementCache& Database::ensure_statement_cache() {
     if (!stmt_cache_) {
@@ -807,6 +1032,9 @@ Expected<Statement> Database::try_prepare(std::string_view sql,
     int const rc = sqlite3_prepare_v3(db_holder_.get(), sql_str.c_str(),
                                       static_cast<int>(sql_str.size()),
                                       flags.raw(), &stmt, &raw_tail);
+    if (auto auth_err = sink.check_error(rc)) {
+        return std::unexpected(std::move(*auth_err));
+    }
     if (rc != SQLITE_OK) {
         return std::unexpected(make_sqlite_error(rc, db_holder_.get()));
     }

@@ -124,6 +124,67 @@ probabilistically unique identifiers, not a substitute for cryptographic
 tokens. Any other process writing through a schema with UUID defaults must
 register equivalent functions on its connection.
 
+## Async Read-Only Queries & Secondary Connections
+
+For concurrent read-only queries against a file-backed database, open a
+secondary connection directly with `Database::open_secondary_readonly()` (or
+`try_open_secondary_readonly()`), or create an `AsyncReadPool`:
+
+```cpp
+sqlitex::Database primary("app.db");
+primary.execute("PRAGMA journal_mode = WAL");
+
+auto pool = sqlitex::AsyncReadPool::open(primary, {
+    .worker_count = 2,
+    .max_connections = 8,
+    .max_queue_size = 64,
+    .default_page_rows = 100,
+    .default_page_bytes = 1024 * 1024,
+    .default_timeout = std::chrono::seconds(30),
+});
+
+auto reader = pool.submit(
+    sqlitex::AsyncQuery("SELECT id, name FROM users WHERE active = :a ORDER BY id")
+        .bind(":a", 1)
+        .page_rows(50)
+        .timeout(std::chrono::seconds(5)));
+
+while (true) {
+    auto page = reader.next_page().get();
+    if (!page) {
+        // Handle AsyncErrorCode: Cancelled, DeadlineExceeded, RowTooLarge, ...
+        break;
+    }
+    for (const auto& row : page->rows) {
+        // Owned sqlitex::Value cells remain valid after reader/pool destruction
+    }
+    if (!page->has_more) break;
+}
+```
+
+Key properties and trade-offs:
+- **Ordinary file-backed main databases only**: rejects `:memory:`, temporary,
+  URI, custom VFS, post-open `deserialize("main")`, and user-attached schemas.
+  Secondary connections open with `ReadOnly | PrivateCache | FullMutex`,
+  `PRAGMA query_only = ON`, and a strict read-only authorizer, and may outlive
+  the primary connection.
+- **Stable snapshots & decoupled pooling**: `max_connections` secondary
+  connections are opened lazily and retained by parked cursors between pages so
+  all pages share a consistent SQLite snapshot, while `worker_count` execution
+  threads stay free to serve other queries.
+- **WAL vs rollback journal**: `AsyncReadPool` does not change journal mode.
+  WAL mode is recommended for concurrent reads and writes; note that long-lived
+  parked readers hold a WAL read mark and delay WAL checkpointing until closed
+  or expired. In rollback-journal mode, writes and reads contend on file locks
+  (serviced via a cancel/deadline-aware busy handler).
+- **Cooperative cancellation & deadlines**: enforced via SQLite's progress
+  handler and a custom CV-backed busy handler (no `sqlite3_interrupt()`), with
+  `reader.cancel()`, `std::stop_token`, and a watchdog thread enforcing
+  end-to-end deadlines across queued, running, busy-waiting, and parked states.
+  Blocking OS/VFS I/O, slow custom SQL functions, and single-opcode unfiltered
+  `SELECT COUNT(*)` (`OP_Count`) do not invoke the progress callback and may
+  delay return.
+
 ## Requirements
 
 - **C++23** compiler (Clang 17+ / AppleClang 16+, GCC 13+, MSVC 2022 17.8+)

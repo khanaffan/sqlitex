@@ -694,6 +694,16 @@ std::shared_ptr<void> retain_vfs(sqlite3_vfs* raw_vfs) {
     return std::make_shared<VfsLease>(std::move(st));
 }
 
+bool is_custom_vfs(sqlite3_vfs* raw_vfs) noexcept {
+    if (raw_vfs == nullptr ||
+        g_custom_vfs_count.load(std::memory_order_acquire) == 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_custom_vfs_mutex);
+    auto it = g_custom_vfs_registry.find(raw_vfs);
+    return it != g_custom_vfs_registry.end() && !it->second.expired();
+}
+
 } // namespace detail
 
 VfsRegistration::VfsRegistration(std::string name, std::unique_ptr<Vfs> vfs,

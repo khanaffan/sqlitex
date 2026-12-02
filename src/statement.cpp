@@ -372,6 +372,9 @@ bool Statement::step() {
 Expected<bool> Statement::try_step() {
     detail::AuthSink sink(sqlite3_db_handle(stmt_));
     int const rc = sqlite3_step(stmt_);
+    if (auto auth_err = sink.check_error(rc)) {
+        return std::unexpected(std::move(*auth_err));
+    }
     if (rc == SQLITE_ROW) {
         return true;
     }
@@ -460,12 +463,33 @@ Value Statement::column_value(int index) const {
         return Value(static_cast<int64_t>(sqlite3_column_int64(stmt_, index)));
     case SQLITE_FLOAT:
         return Value(sqlite3_column_double(stmt_, index));
-    case SQLITE_TEXT:
-        return Value(std::string(
-            reinterpret_cast<const char*>(sqlite3_column_text(stmt_, index)),
-            static_cast<std::size_t>(sqlite3_column_bytes(stmt_, index))));
-    case SQLITE_BLOB:
-        return Value(column_blob(index));
+    case SQLITE_TEXT: {
+        const auto* text =
+            reinterpret_cast<const char*>(sqlite3_column_text(stmt_, index));
+        int const bytes = sqlite3_column_bytes(stmt_, index);
+        if (text == nullptr) {
+            sqlite3* raw_db = sqlite3_db_handle(stmt_);
+            if (raw_db != nullptr && sqlite3_errcode(raw_db) == SQLITE_NOMEM) {
+                throw_on_error(SQLITE_NOMEM, raw_db);
+            }
+            return Value(std::string{});
+        }
+        return Value(std::string(text, static_cast<std::size_t>(bytes)));
+    }
+    case SQLITE_BLOB: {
+        const auto* data =
+            static_cast<const std::byte*>(sqlite3_column_blob(stmt_, index));
+        int const bytes = sqlite3_column_bytes(stmt_, index);
+        if (data == nullptr) {
+            sqlite3* raw_db = sqlite3_db_handle(stmt_);
+            if (raw_db != nullptr && sqlite3_errcode(raw_db) == SQLITE_NOMEM) {
+                throw_on_error(SQLITE_NOMEM, raw_db);
+            }
+            return Value(std::vector<std::byte>{});
+        }
+        return Value(
+            std::span<const std::byte>(data, static_cast<std::size_t>(bytes)));
+    }
     case SQLITE_NULL:
     default:
         return Value(nullptr);

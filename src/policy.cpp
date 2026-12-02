@@ -362,6 +362,12 @@ void AuthSink::record_denial(const AuthorizerRequest& request) noexcept {
 }
 
 void AuthSink::check(int rc, const char* message) {
+    if (auto err = check_error(rc, message)) {
+        throw AuthError(SQLITE_AUTH, err->what());
+    }
+}
+
+std::optional<Error> AuthSink::check_error(int rc, const char* message) {
     if (exception_) {
         std::exception_ptr exc = std::exchange(exception_, nullptr);
         std::rethrow_exception(exc);
@@ -373,8 +379,9 @@ void AuthSink::check(int rc, const char* message) {
         msg += " [denied by policy: ";
         msg += denial_;
         msg += ']';
-        throw AuthError(SQLITE_AUTH, std::move(msg));
+        return Error(SQLITE_AUTH, std::move(msg));
     }
+    return std::nullopt;
 }
 
 // ----------------------------------------------------------------------------

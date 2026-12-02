@@ -13,6 +13,7 @@ set(TEST_SOURCES
     test_statement.cpp
     test_statement_cache.cpp
     test_statement_value_vtab.cpp
+    test_async_query.cpp
     test_function.cpp
     test_uuid.cpp
     test_virtual_table.cpp

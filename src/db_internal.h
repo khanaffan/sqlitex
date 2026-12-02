@@ -4,11 +4,14 @@
 // (Session, ModuleRegistration, Fts5TokenizerInstance) as well as custom VFS
 // registrations.  Not installed.
 
+#include "sqlitex/error.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 
 struct sqlite3_vfs;
@@ -100,15 +103,34 @@ class DbLifetime {
     std::unordered_map<Token, CleanupFn> dependents_;
 };
 
-/// Internal friend helper to obtain a Database's lifetime block.
+/// Resolved file-backed database identity used to open independent read-only
+/// secondary connections (even after the primary connection is closed/moved).
+struct SecondaryTarget {
+    std::string path;
+    std::string vfs_name;
+    bool has_posix_id = false;
+    uint64_t posix_dev = 0;
+    uint64_t posix_ino = 0;
+};
+
+/// Internal friend helper to obtain a Database's lifetime block and secondary
+/// connection target.
 struct DatabaseAccess {
     static std::shared_ptr<DbLifetime> lifetime(const Database& db) noexcept;
+    static Expected<SecondaryTarget> resolve_secondary_target(
+        const Database& db);
+    static Expected<Database> open_secondary_from_target(
+        const SecondaryTarget& target, const Database* verify_primary = nullptr,
+        bool require_multithread = false);
 };
 
 /// Retain a custom sqlitex::VfsRegistration backing `vfs` (if any) so the
 /// underlying `sqlite3_vfs` and `Vfs` outlive the Database connection even if
 /// `VfsRegistration` is destroyed first. Returns nullptr for non-custom VFSes.
 std::shared_ptr<void> retain_vfs(sqlite3_vfs* vfs);
+
+/// Return true if `vfs` is registered in sqlitex's custom VFS registry.
+bool is_custom_vfs(sqlite3_vfs* vfs) noexcept;
 
 } // namespace detail
 } // namespace sqlitex

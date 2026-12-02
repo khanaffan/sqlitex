@@ -499,6 +499,16 @@ class SQLITEX_EXPORT Database {
         open(detail::path_to_utf8(path), flags, vfs);
     }
 
+    /// Open an independent read-only secondary connection to the same ordinary
+    /// file-backed main database (committed data only; no primary transaction,
+    /// temp tables, custom functions, pragmas, or policies are inherited).
+    /// Rejects closed, in-memory, temporary, URI, custom-VFS, post-open
+    /// deserialized, or attached-database connections.
+    [[nodiscard]] Database open_secondary_readonly() const;
+
+    /// Non-throwing counterpart of open_secondary_readonly().
+    [[nodiscard]] Expected<Database> try_open_secondary_readonly() const;
+
     /// Close the database connection (sqlite3_close_v2). Called automatically
     /// on destruction.
     void close() noexcept;
@@ -1098,6 +1108,9 @@ class SQLITEX_EXPORT Database {
     std::shared_ptr<detail::DbLifetime> lifetime_{};
     std::unique_ptr<sqlite3, Deleter> db_holder_{};
     StatementCache stmt_cache_{};
+    std::string open_path_{};
+    std::string open_vfs_{};
+    OpenFlags open_flags_{};
 
     HookState& ensure_hooks();
     StatementCache& ensure_statement_cache();
