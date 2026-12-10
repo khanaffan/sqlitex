@@ -10,11 +10,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Added standalone cross-platform C++23 CLI shell (`sqlitex-shell`, gated by
-  `SQLITEX_BUILD_SHELL`, defaulting to `PROJECT_IS_TOP_LEVEL`) with interactive
-  native POSIX/Windows line editing and in-session history, piped/script
-  execution, `-c/--command`, `--mode table|csv|json`, `--readonly`,
-  signal-safe `Ctrl-C` query cancellation, and `.help`/`.mode`/`.tables`/`.schema`/`.quit`
-  commands.
+  `SQLITEX_BUILD_SHELL`, defaulting to `PROJECT_IS_TOP_LEVEL`) with:
+  - Interactive native POSIX/Windows line editing, persistent history
+    (`--history`/`--no-history`/`SQLITEX_HISTORY`), `Tab` completion
+    (dot-commands, SQL keywords, live table/column names), ANSI syntax
+    highlighting (`--no-color`/`NO_COLOR`), and signal-safe `Ctrl-C` query
+    cancellation.
+  - Piped/script execution, `-c/--command`, `--mode table|csv|json`,
+    `--headers on|off`, `--timer`, and `--readonly`.
+  - Extended dot-commands: `.help`, `.mode`, `.headers`, `.timer`, `.open`,
+    `.read`, `.databases`, `.tables`, `.indexes`, `.schema`, `.dump`, `.import`,
+    `.quit`/`.exit`, and CloudSQLite `.bcv` commands (`init`, `attach`,
+    `detach`, `poll`, `upload`, `revert`, `prefetch`, `open`, `vtab`, `status`)
+    when `SQLITEX_BCVFS=ON`.
 
 ### Changed
 

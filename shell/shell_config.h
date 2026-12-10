@@ -24,6 +24,11 @@ struct CliOptions {
     std::vector<std::string> commands;
     OutputMode mode = OutputMode::Table;
     bool readonly = false;
+    bool show_headers = true;
+    bool show_timer = false;
+    bool no_color = false;
+    bool no_history = false;
+    std::optional<std::string> history_file;
     bool show_help = false;
     bool show_version = false;
 };

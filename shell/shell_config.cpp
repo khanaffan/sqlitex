@@ -73,6 +73,58 @@ std::expected<CliOptions, std::string> parse_cli_args(
                 opts.readonly = true;
                 continue;
             }
+            if (arg == "--no-color") {
+                opts.no_color = true;
+                continue;
+            }
+            if (arg == "--no-history") {
+                opts.no_history = true;
+                continue;
+            }
+            if (arg == "--timer") {
+                opts.show_timer = true;
+                continue;
+            }
+            if (arg == "--history") {
+                if (i + 1 >= args.size()) {
+                    return std::unexpected("Missing path for --history");
+                }
+                opts.history_file = args[++i];
+                continue;
+            }
+            if (arg.starts_with("--history=")) {
+                opts.history_file = std::string(arg.substr(10));
+                continue;
+            }
+            if (arg == "--headers") {
+                if (i + 1 >= args.size()) {
+                    return std::unexpected(
+                        "Missing value for --headers (expected on or off)");
+                }
+                std::string const val = to_lower_ascii(args[++i]);
+                if (val == "on" || val == "true" || val == "1") {
+                    opts.show_headers = true;
+                } else if (val == "off" || val == "false" || val == "0") {
+                    opts.show_headers = false;
+                } else {
+                    return std::unexpected("Invalid value for --headers '" +
+                                           args[i] + "' (expected on or off)");
+                }
+                continue;
+            }
+            if (arg.starts_with("--headers=")) {
+                std::string const val = to_lower_ascii(arg.substr(10));
+                if (val == "on" || val == "true" || val == "1") {
+                    opts.show_headers = true;
+                } else if (val == "off" || val == "false" || val == "0") {
+                    opts.show_headers = false;
+                } else {
+                    return std::unexpected("Invalid value for --headers '" +
+                                           std::string(arg.substr(10)) +
+                                           "' (expected on or off)");
+                }
+                continue;
+            }
             if (arg == "-m" || arg == "--mode") {
                 if (i + 1 >= args.size()) {
                     return std::unexpected("Missing value for " +
@@ -144,7 +196,15 @@ std::string format_usage() {
         << "  -c, --command <SQL>     Execute SQL (repeatable; uses :memory: "
            "if no database given)\n"
         << "  -m, --mode <mode>       Output mode: table (default), csv, json\n"
+        << "      --headers <on|off>  Show column headers in table/csv mode "
+           "(default: on)\n"
+        << "      --timer             Print query execution time to stderr\n"
         << "      --readonly          Open database in read-only mode\n"
+        << "      --no-color          Disable interactive ANSI syntax "
+           "highlighting\n"
+        << "      --no-history        Disable loading/saving persistent "
+           "history\n"
+        << "      --history <path>    Override history file path\n"
         << "  -h, --help              Show this help message and exit\n"
         << "  -v, --version           Show sqlitex and SQLite versions and "
            "exit\n"
@@ -158,10 +218,22 @@ std::string format_usage() {
         << "Dot-commands (at a fresh prompt or script line):\n"
         << "  .help                   Show dot-command help\n"
         << "  .mode [table|csv|json]  Show or set output mode\n"
+        << "  .headers [on|off]       Show or set header display for "
+           "table/csv\n"
+        << "  .timer [on|off]         Show or set query execution timer\n"
+        << "  .open [--readonly] [--vfs <name>] [path]\n"
+        << "                          Close current database and open another\n"
+        << "  .read <file>            Execute SQL and dot-commands from a "
+           "file\n"
+        << "  .databases              List attached databases\n"
         << "  .tables [pattern]       List tables and views (optional LIKE "
            "pattern)\n"
+        << "  .indexes [table]        List indexes (optionally for one table)\n"
         << "  .schema [pattern]       Show CREATE statements (optional LIKE "
            "pattern)\n"
+        << "  .dump [table]           Dump database or table as SQL script\n"
+        << "  .import <file> <table>  Import RFC 4180 CSV file into a table\n"
+        << "  .bcv <subcommand> ...   CloudSQLite (bcVFS) management commands\n"
         << "  .quit [code]            Exit shell (alias: .exit)\n";
     return oss.str();
 }

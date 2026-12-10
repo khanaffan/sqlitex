@@ -5,10 +5,12 @@
 #include <sqlitex/statement.h>
 
 #include <cstddef>
+#include <istream>
 #include <ostream>
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace sqlitex::shell {
 
@@ -38,11 +40,24 @@ void write_csv_field(std::ostream& out, std::string_view field);
 /// sanitization.
 void write_json_string(std::ostream& out, std::string_view text);
 
+/// Quote a SQLite identifier with double quotes (escaping embedded `"`).
+[[nodiscard]] std::string quote_sql_identifier(std::string_view ident);
+
+/// Format a statement column value as a SQLite SQL literal for `.dump`.
+[[nodiscard]] std::string format_sql_literal(sqlitex::Statement& stmt, int col);
+
+/// Read one RFC 4180 CSV record from `in` into `row`.
+/// Returns true if a record was read, false on clean EOF. Sets `error` on
+/// malformed CSV (e.g. unterminated quote).
+[[nodiscard]] bool read_csv_row(std::istream& in, std::vector<std::string>& row,
+                                std::string& error);
+
 /// Execute/step a prepared statement to completion and write its result set (if
 /// any). Returns false if writing to `out` fails; throws sqlitex::Error on
 /// SQLite step failure.
 [[nodiscard]] bool write_result_set(
     sqlitex::Statement& stmt, OutputMode mode, std::ostream& out,
-    std::size_t table_sample_rows = kDefaultTableSampleRows);
+    std::size_t table_sample_rows = kDefaultTableSampleRows,
+    bool show_headers = true);
 
 } // namespace sqlitex::shell

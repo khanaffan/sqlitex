@@ -246,7 +246,7 @@ with zero external dependencies, built and installed by default for top-level
 builds (`SQLITEX_BUILD_SHELL=ON`).
 
 ```bash
-# Interactive in-memory session (native line editing + in-session history)
+# Interactive session (persistent history, Tab completion, ANSI syntax highlighting)
 sqlitex-shell
 
 # Open or create a file database
@@ -255,26 +255,37 @@ sqlitex-shell app.db
 # One-liners against :memory: or a file database
 sqlitex-shell -c "SELECT 1 + 1 AS sum"
 sqlitex-shell --mode json -c "SELECT 1 AS a, 'hello' AS b"
-sqlitex-shell --readonly --mode csv app.db "SELECT * FROM users"
+sqlitex-shell --readonly --mode csv --headers off app.db "SELECT * FROM users"
+sqlitex-shell --timer --no-color --no-history -c "SELECT count(*) FROM sqlite_master"
 
 # Piped / scripted execution (stops on first error, nonzero exit code)
 sqlitex-shell --mode json app.db < query.sql
 ```
 
+- **CLI options**: `--mode table|csv|json`, `--headers on|off`, `--timer`,
+  `--readonly`, `-c/--command <SQL>`, `--history <path>`, `--no-history`,
+  `--no-color` (also honors `NO_COLOR` and `SQLITEX_HISTORY` environment
+  variables), `--version`, `--help`.
+- **Interactive UX**: native POSIX/Windows line editing, persistent history
+  (`~/.sqlitex_history` or `%USERPROFILE%\.sqlitex_history`), `Tab` completion
+  (dot-commands, subcommands, SQL keywords, and live table/view/column names),
+  ANSI syntax highlighting, and signal-safe `Ctrl-C` query cancellation.
 - **Dot-commands** (recognized at a fresh prompt or script line): `.help`,
-  `.mode [table|csv|json]`, `.tables [pattern]`, `.schema [pattern]`, and
-  `.quit [code]` / `.exit [code]`.
+  `.mode [table|csv|json]`, `.headers [on|off]`, `.timer [on|off]`,
+  `.open [--readonly] [--vfs <name>] [path]`, `.read <file>`,
+  `.databases`, `.tables [pattern]`, `.indexes [table]`, `.schema [pattern]`,
+  `.dump [table]`, `.import <file> <table>`, `.bcv <subcommand>` (CloudSQLite
+  bcVFS operations when built with `SQLITEX_BCVFS=ON`: `init`, `attach`,
+  `detach`, `poll`, `upload`, `revert`, `prefetch`, `open`, `vtab`, `status`),
+  and `.quit [code]` / `.exit [code]`.
 - **Output formats**:
   - `table` (default): aligned columns using bounded lookahead (100 rows),
     escaping control characters/ANSI escapes, `NULL` for nulls, `X'...'` for blobs.
-  - `csv`: RFC 4180 quoting with a header row per result set, empty fields for
-    `NULL`, `X'...'` for blobs.
+  - `csv`: RFC 4180 quoting with optional header row per result set, empty
+    fields for `NULL`, `X'...'` for blobs.
   - `json`: streamed JSON Lines (`{"columns":[...],"rows":[...]}` per result
     set), `null` for `NULL` and non-finite floats, uppercase hex strings for
     blobs, U+FFFD replacement for invalid UTF-8.
-- **Phase 1 limitations**: local databases only (no CloudSQLite commands),
-  in-session-only history (no history file), UTF-8 codepoint cursor movement
-  (combining-mark/east-asian double-width alignment deferred to Phase 2).
 
 ## Project Structure
 

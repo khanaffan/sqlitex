@@ -483,16 +483,18 @@ TEST(ShellIntegrationTest, InteractivePtyEditingHistoryAndCtrlC) {
             ::close(slave_fd);
         }
         ::execl(SQLITEX_SHELL_EXECUTABLE, SQLITEX_SHELL_EXECUTABLE, "--mode",
-                "json", static_cast<char*>(nullptr));
+                "json", "--no-history", "--no-color",
+                static_cast<char*>(nullptr));
         ::_exit(127);
     }
     ::close(slave_fd);
 
     auto read_until = [&](std::string& acc, std::string_view needle,
-                          std::size_t from_pos = 0, int timeout_ms = 3000) {
-        int elapsed = 0;
+                          std::size_t from_pos = 0, int timeout_ms = 5000) {
+        auto const deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(timeout_ms);
         while (acc.find(needle, from_pos) == std::string::npos &&
-               elapsed < timeout_ms) {
+               std::chrono::steady_clock::now() < deadline) {
             fd_set rfds;
             FD_ZERO(&rfds);
             FD_SET(master_fd, &rfds);
@@ -500,7 +502,7 @@ TEST(ShellIntegrationTest, InteractivePtyEditingHistoryAndCtrlC) {
             int const sr =
                 ::select(master_fd + 1, &rfds, nullptr, nullptr, &tv);
             if (sr > 0 && FD_ISSET(master_fd, &rfds)) {
-                char buf[512];
+                char buf[4096];
                 ssize_t const n = ::read(master_fd, buf, sizeof(buf));
                 if (n > 0) {
                     acc.append(buf, static_cast<std::size_t>(n));
@@ -508,7 +510,6 @@ TEST(ShellIntegrationTest, InteractivePtyEditingHistoryAndCtrlC) {
                     break;
                 }
             }
-            elapsed += 50;
         }
         return acc.find(needle, from_pos) != std::string::npos;
     };
@@ -582,8 +583,441 @@ TEST(ShellIntegrationTest, InteractivePtyEditingHistoryAndCtrlC) {
 
     ::close(master_fd);
 }
+
+TEST(ShellIntegrationTest, InteractivePtyTabCompletionAndPersistentHistory) {
+    auto const tmp_dir = std::filesystem::temp_directory_path() /
+                         ("sqlitex_pty_hist_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(tmp_dir);
+    auto const hist_path = tmp_dir / "history.txt";
+
+    int master_fd = ::posix_openpt(O_RDWR | O_NOCTTY);
+    ASSERT_GE(master_fd, 0);
+    ASSERT_EQ(::grantpt(master_fd), 0);
+    ASSERT_EQ(::unlockpt(master_fd), 0);
+    const char* slave_name = ::ptsname(master_fd);
+    ASSERT_NE(slave_name, nullptr);
+    int slave_fd = ::open(slave_name, O_RDWR | O_NOCTTY);
+    ASSERT_GE(slave_fd, 0);
+
+    std::string const hist_str = hist_path.string();
+    pid_t const pid = ::fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        ::close(master_fd);
+        ::setsid();
+        ::ioctl(slave_fd, TIOCSCTTY, 0);
+        ::dup2(slave_fd, STDIN_FILENO);
+        ::dup2(slave_fd, STDOUT_FILENO);
+        ::dup2(slave_fd, STDERR_FILENO);
+        if (slave_fd > STDERR_FILENO) {
+            ::close(slave_fd);
+        }
+        ::execl(SQLITEX_SHELL_EXECUTABLE, SQLITEX_SHELL_EXECUTABLE, "--mode",
+                "json", "--no-color", "--history", hist_str.c_str(),
+                static_cast<char*>(nullptr));
+        ::_exit(127);
+    }
+    ::close(slave_fd);
+
+    auto read_until = [&](std::string& acc, std::string_view needle,
+                          std::size_t from_pos = 0, int timeout_ms = 5000) {
+        auto const deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(timeout_ms);
+        while (acc.find(needle, from_pos) == std::string::npos &&
+               std::chrono::steady_clock::now() < deadline) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(master_fd, &rfds);
+            timeval tv{0, 50'000};
+            if (::select(master_fd + 1, &rfds, nullptr, nullptr, &tv) > 0 &&
+                FD_ISSET(master_fd, &rfds)) {
+                char buf[4096];
+                ssize_t const n = ::read(master_fd, buf, sizeof(buf));
+                if (n > 0) {
+                    acc.append(buf, static_cast<std::size_t>(n));
+                } else {
+                    break;
+                }
+            }
+        }
+        return acc.find(needle, from_pos) != std::string::npos;
+    };
+    auto send = [&](std::string_view data) {
+        ASSERT_EQ(::write(master_fd, data.data(), data.size()),
+                  static_cast<ssize_t>(data.size()));
+    };
+
+    std::string transcript;
+    ASSERT_TRUE(read_until(transcript, "sqlitex> ")) << transcript;
+
+    // Create a table and insert a row
+    std::size_t pos = transcript.size();
+    send(
+        "CREATE TABLE gadgets(widget_label TEXT); INSERT INTO gadgets VALUES "
+        "('sprocket');\r");
+    ASSERT_TRUE(read_until(transcript, "('sprocket');\x1b[K\r\n", pos))
+        << transcript;
+    ASSERT_TRUE(
+        read_until(transcript, "sqlitex> ", transcript.rfind("sprocket")))
+        << transcript;
+
+    // Tab-complete column name `widget_label` and table name `gadgets`
+    pos = transcript.size();
+    send("SELECT widget_\t FROM gadg\t;\r");
+    ASSERT_TRUE(read_until(
+        transcript,
+        "{\"columns\":[\"widget_label\"],\"rows\":[[\"sprocket\"]]}", pos))
+        << transcript;
+    ASSERT_TRUE(read_until(transcript, "sqlitex> ", transcript.rfind("rows")))
+        << transcript;
+
+    // Exit with Ctrl-D so history is saved
+    send("\x04");
+    int status = 0;
+    pid_t waited = 0;
+    for (int i = 0; i < 60; ++i) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(master_fd, &rfds);
+        timeval tv{0, 50'000};
+        if (::select(master_fd + 1, &rfds, nullptr, nullptr, &tv) > 0 &&
+            FD_ISSET(master_fd, &rfds)) {
+            char buf[256];
+            (void)::read(master_fd, buf, sizeof(buf));
+        }
+        waited = ::waitpid(pid, &status, WNOHANG);
+        if (waited == pid) {
+            break;
+        }
+    }
+    if (waited != pid) {
+        ::kill(pid, SIGKILL);
+        ::waitpid(pid, &status, 0);
+        FAIL() << "Shell did not exit cleanly";
+    }
+    ::close(master_fd);
+
+    EXPECT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+
+    // Verify history file was persisted with the completed command
+    ASSERT_TRUE(std::filesystem::exists(hist_path));
+    SessionHistory loaded;
+    ASSERT_TRUE(loaded.load_from_file(hist_str));
+    EXPECT_GE(loaded.size(), 2u);
+    auto last = loaded.navigate_up("");
+    ASSERT_TRUE(last.has_value());
+    EXPECT_EQ(*last, "SELECT widget_label FROM gadgets;");
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+}
 #endif
 
 #endif
+
+// ============================================================================
+// Phase 2 unit and engine tests
+// ============================================================================
+
+TEST(ShellCliTest, Phase2OptionsParsing) {
+    auto res = parse_cli_args(std::vector<std::string>{
+        "--no-color", "--no-history", "--history", "/tmp/h.txt", "--headers",
+        "off", "--timer", "-c", "SELECT 1"});
+    ASSERT_TRUE(res.has_value()) << res.error();
+    EXPECT_TRUE(res->no_color);
+    EXPECT_TRUE(res->no_history);
+    ASSERT_TRUE(res->history_file.has_value());
+    EXPECT_EQ(*res->history_file, "/tmp/h.txt");
+    EXPECT_FALSE(res->show_headers);
+    EXPECT_TRUE(res->show_timer);
+
+    auto bad = parse_cli_args(std::vector<std::string>{"--headers=maybe"});
+    EXPECT_FALSE(bad.has_value());
+}
+
+TEST(ShellFormatterTest, CsvParserAndHeadersToggle) {
+    // RFC 4180 CSV parser: quotes, doubled quotes, embedded newline, CRLF
+    std::istringstream csv(
+        "id,note\r\n1,\"hello, \"\"world\"\"\"\r\n2,\"line1\nline2\"\n");
+    std::vector<std::string> row;
+    std::string err;
+
+    ASSERT_TRUE(read_csv_row(csv, row, err)) << err;
+    ASSERT_EQ(row.size(), 2u);
+    EXPECT_EQ(row[0], "id");
+    EXPECT_EQ(row[1], "note");
+
+    ASSERT_TRUE(read_csv_row(csv, row, err)) << err;
+    ASSERT_EQ(row.size(), 2u);
+    EXPECT_EQ(row[0], "1");
+    EXPECT_EQ(row[1], "hello, \"world\"");
+
+    ASSERT_TRUE(read_csv_row(csv, row, err)) << err;
+    ASSERT_EQ(row.size(), 2u);
+    EXPECT_EQ(row[0], "2");
+    EXPECT_EQ(row[1], "line1\nline2");
+
+    EXPECT_FALSE(read_csv_row(csv, row, err));
+    EXPECT_TRUE(err.empty());
+
+    // Unterminated quote produces an error
+    std::istringstream bad_csv("1,\"unterminated");
+    EXPECT_FALSE(read_csv_row(bad_csv, row, err));
+    EXPECT_FALSE(err.empty());
+
+    // show_headers = false suppresses header in table and csv modes
+    sqlitex::Database db(":memory:");
+    {
+        auto stmt = db.prepare("SELECT 42 AS answer");
+        std::ostringstream out;
+        ASSERT_TRUE(write_result_set(stmt, OutputMode::Csv, out,
+                                     kDefaultTableSampleRows, false));
+        EXPECT_EQ(out.str(), "42\n");
+    }
+    {
+        auto stmt = db.prepare("SELECT 42 AS answer");
+        std::ostringstream out;
+        ASSERT_TRUE(write_result_set(stmt, OutputMode::Table, out,
+                                     kDefaultTableSampleRows, false));
+        EXPECT_EQ(out.str(), "42\n");
+    }
+}
+
+TEST(ShellLineEditorTest, PersistentHistoryRoundTrip) {
+    auto const tmp_dir =
+        std::filesystem::temp_directory_path() / "sqlitex_hist_unit_test";
+    std::filesystem::create_directories(tmp_dir);
+    auto const hist_file = tmp_dir / "hist.txt";
+
+    {
+        SessionHistory hist;
+        hist.add("SELECT 1;");
+        hist.add("SELECT 'a\\b'\nFROM t;");
+        hist.add("SELECT 'a\\b'\nFROM t;"); // deduplicated
+        ASSERT_TRUE(hist.save_to_file(hist_file.string()));
+    }
+
+    SessionHistory loaded;
+    ASSERT_TRUE(loaded.load_from_file(hist_file.string()));
+    ASSERT_EQ(loaded.size(), 2u);
+    EXPECT_EQ(loaded.navigate_up(""), "SELECT 'a\\b'\nFROM t;");
+    EXPECT_EQ(loaded.navigate_up(""), "SELECT 1;");
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+TEST(ShellLineEditorTest, TabCompletionAndSyntaxHighlighting) {
+    // Single match replaces token
+    LineBuffer buf;
+    buf.set("SEL");
+    EXPECT_TRUE(apply_completion(buf, {"SELECT"}));
+    EXPECT_EQ(buf.text(), "SELECT");
+
+    // Multiple matches extend to longest common prefix
+    buf.set("us");
+    EXPECT_TRUE(apply_completion(buf, {"users_active", "users_archived"}));
+    EXPECT_EQ(buf.text(), "users_a");
+    // Second call at LCP returns false so caller can list options
+    EXPECT_FALSE(apply_completion(buf, {"users_active", "users_archived"}));
+
+    // Syntax highlighter wraps keywords, strings, numbers, comments, dot-cmds
+    std::string const hl_sql = highlight_sql_line("SELECT 'hi', 42 -- comment");
+    EXPECT_NE(hl_sql.find("\x1b[1;34mSELECT\x1b[0m"), std::string::npos);
+    EXPECT_NE(hl_sql.find("\x1b[32m'hi'\x1b[0m"), std::string::npos);
+    EXPECT_NE(hl_sql.find("\x1b[33m42\x1b[0m"), std::string::npos);
+    EXPECT_NE(hl_sql.find("\x1b[90m-- comment\x1b[0m"), std::string::npos);
+
+    std::string const hl_dot = highlight_sql_line(".tables foo");
+    EXPECT_NE(hl_dot.find("\x1b[36m.tables\x1b[0m"), std::string::npos);
+}
+
+TEST(ShellEngineTest, ExtendedDotCommandsOpenReadDumpImport) {
+    auto const tmp_dir =
+        std::filesystem::temp_directory_path() / "sqlitex_p2_engine_test";
+    std::filesystem::create_directories(tmp_dir);
+    auto const csv_path = tmp_dir / "people.csv";
+    auto const script_path = tmp_dir / "init.sql";
+    auto const cycle_path = tmp_dir / "cycle.sql";
+    auto const file_db_path = tmp_dir / "other.db";
+
+    {
+        std::ofstream f(csv_path, std::ios::binary);
+        f << "name,bio\nAlice,\"likes, commas\"\nBob,\"line1\nline2\"\n";
+    }
+    {
+        std::ofstream f(script_path);
+        f << "CREATE TABLE from_script(k INTEGER);\n"
+             "INSERT INTO from_script VALUES (99);\n";
+    }
+    {
+        std::ofstream f(cycle_path);
+        f << ".read \"" << cycle_path.string() << "\"\n";
+    }
+
+    sqlitex::Database db(":memory:");
+    std::ostringstream out;
+    std::ostringstream err;
+    ShellEngine engine(db, OutputMode::Json, out, err);
+
+    // .import creates table from CSV header and imports quoted/multiline rows
+    auto imp =
+        engine.execute_dot_command(".import \"" + csv_path.string() + "\" ppl");
+    EXPECT_EQ(imp.status, DotCommandStatus::Ok) << err.str();
+
+    ASSERT_TRUE(engine.execute_sql("SELECT name, bio FROM ppl ORDER BY name;"));
+    EXPECT_EQ(out.str(),
+              "{\"columns\":[\"name\",\"bio\"],"
+              "\"rows\":[[\"Alice\",\"likes, commas\"],"
+              "[\"Bob\",\"line1\\nline2\"]]}\n");
+    out.str("");
+
+    // .indexes and .databases
+    ASSERT_TRUE(engine.execute_sql("CREATE INDEX idx_ppl_name ON ppl(name);"));
+    auto idx_res = engine.execute_dot_command(".indexes ppl");
+    EXPECT_EQ(idx_res.status, DotCommandStatus::Ok) << err.str();
+    EXPECT_EQ(out.str(), "idx_ppl_name\n");
+    out.str("");
+
+    auto dbs_res = engine.execute_dot_command(".databases");
+    EXPECT_EQ(dbs_res.status, DotCommandStatus::Ok) << err.str();
+    EXPECT_NE(out.str().find("\"main\""), std::string::npos);
+    out.str("");
+
+    // .timer on writes timing to stderr, not stdout
+    EXPECT_EQ(engine.execute_dot_command(".timer on").status,
+              DotCommandStatus::Ok);
+    ASSERT_TRUE(engine.execute_sql("SELECT 1;"));
+    EXPECT_NE(err.str().find("Run Time: real "), std::string::npos);
+    EXPECT_EQ(engine.execute_dot_command(".timer off").status,
+              DotCommandStatus::Ok);
+    out.str("");
+    err.str("");
+
+    // .headers off
+    EXPECT_EQ(engine.execute_dot_command(".mode csv").status,
+              DotCommandStatus::Ok);
+    EXPECT_EQ(engine.execute_dot_command(".headers off").status,
+              DotCommandStatus::Ok);
+    ASSERT_TRUE(engine.execute_sql("SELECT 7 AS v;"));
+    EXPECT_EQ(out.str(), "7\n");
+    out.str("");
+    EXPECT_EQ(engine.execute_dot_command(".headers on").status,
+              DotCommandStatus::Ok);
+    EXPECT_EQ(engine.execute_dot_command(".mode json").status,
+              DotCommandStatus::Ok);
+
+    // .dump round-trip into a brand-new database
+    ASSERT_TRUE(engine.execute_sql(
+        "CREATE TABLE mixed(a INT, b REAL, c TEXT, d BLOB);"
+        "INSERT INTO mixed VALUES(1, 2.5, 'it''s ok', X'CAFE'), "
+        "(NULL, NULL, NULL, NULL);"));
+    auto dump_res = engine.execute_dot_command(".dump");
+    EXPECT_EQ(dump_res.status, DotCommandStatus::Ok) << err.str();
+    std::string const dump_sql = out.str();
+    out.str("");
+
+    {
+        sqlitex::Database restored(":memory:");
+        std::ostringstream rout;
+        std::ostringstream rerr;
+        ShellEngine reng(restored, OutputMode::Json, rout, rerr);
+        ASSERT_TRUE(reng.execute_sql(dump_sql)) << rerr.str();
+        ASSERT_TRUE(
+            reng.execute_sql("SELECT a, b, c, d FROM mixed ORDER BY a;"));
+        EXPECT_EQ(rout.str(),
+                  "{\"columns\":[\"a\",\"b\",\"c\",\"d\"],"
+                  "\"rows\":[[null,null,null,null],[1,2.5,\"it's ok\",\"CAFE\"]"
+                  "]}\n");
+    }
+
+    // .read executes script and blocks infinite recursion
+    auto read_ok =
+        engine.execute_dot_command(".read \"" + script_path.string() + "\"");
+    EXPECT_EQ(read_ok.status, DotCommandStatus::Ok) << err.str();
+    ASSERT_TRUE(engine.execute_sql("SELECT k FROM from_script;"));
+    EXPECT_EQ(out.str(), "{\"columns\":[\"k\"],\"rows\":[[99]]}\n");
+    out.str("");
+
+    auto read_cycle =
+        engine.execute_dot_command(".read \"" + cycle_path.string() + "\"");
+    EXPECT_EQ(read_cycle.status, DotCommandStatus::Error);
+    EXPECT_NE(err.str().find("nesting limit"), std::string::npos);
+    err.str("");
+
+    // Tab completion includes dot-commands, subcommands, and live tables/cols
+    auto dot_cands = engine.complete_input(".da", 3);
+    ASSERT_EQ(dot_cands.size(), 1u);
+    EXPECT_EQ(dot_cands[0], ".databases");
+
+    auto bcv_cands = engine.complete_input(".bcv st", 7);
+    ASSERT_EQ(bcv_cands.size(), 1u);
+    EXPECT_EQ(bcv_cands[0], "status");
+
+    auto schema_cands = engine.complete_input("SELECT from_sc", 14);
+    ASSERT_EQ(schema_cands.size(), 1u);
+    EXPECT_EQ(schema_cands[0], "from_script");
+
+    // .open switches database; failed .open preserves current database
+    auto bad_open = engine.execute_dot_command(
+        ".open --readonly \"" + (tmp_dir / "missing.db").string() + "\"");
+    EXPECT_EQ(bad_open.status, DotCommandStatus::Error);
+    err.str("");
+    // Old DB is still intact
+    ASSERT_TRUE(engine.execute_sql("SELECT k FROM from_script;"));
+    EXPECT_EQ(out.str(), "{\"columns\":[\"k\"],\"rows\":[[99]]}\n");
+    out.str("");
+
+    auto good_open =
+        engine.execute_dot_command(".open \"" + file_db_path.string() + "\"");
+    EXPECT_EQ(good_open.status, DotCommandStatus::Ok) << err.str();
+    ASSERT_TRUE(engine.execute_sql("CREATE TABLE persisted(x INT);"));
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+TEST(ShellEngineTest, BcvCommandsBehavior) {
+    sqlitex::Database db(":memory:");
+    std::ostringstream out;
+    std::ostringstream err;
+    ShellEngine engine(db, OutputMode::Table, out, err);
+
+    EXPECT_EQ(engine.execute_dot_command(".bcv help").status,
+              DotCommandStatus::Ok);
+    EXPECT_NE(out.str().find(".bcv init"), std::string::npos);
+    out.str("");
+
+    EXPECT_EQ(engine.execute_dot_command(".bcv status").status,
+              DotCommandStatus::Ok);
+#ifdef SQLITEX_HAS_BCVFS
+    EXPECT_NE(out.str().find("bcVFS support: enabled"), std::string::npos);
+    out.str("");
+
+    auto const cache_dir =
+        std::filesystem::temp_directory_path() / "sqlitex_bcv_shell_test";
+    std::filesystem::create_directories(cache_dir);
+    auto init_res = engine.execute_dot_command(
+        ".bcv init \"" + cache_dir.string() + "\" shell_test_bcv");
+    EXPECT_EQ(init_res.status, DotCommandStatus::Ok) << err.str();
+
+    EXPECT_EQ(engine.execute_dot_command(".bcv status").status,
+              DotCommandStatus::Ok);
+    EXPECT_NE(out.str().find("shell_test_bcv"), std::string::npos);
+
+    EXPECT_EQ(engine.execute_dot_command(".bcv vtab").status,
+              DotCommandStatus::Ok)
+        << err.str();
+
+    std::error_code ec;
+    std::filesystem::remove_all(cache_dir, ec);
+#else
+    EXPECT_NE(out.str().find("bcVFS support: disabled"), std::string::npos);
+    auto init_res = engine.execute_dot_command(".bcv init /tmp/unused");
+    EXPECT_EQ(init_res.status, DotCommandStatus::Error);
+    EXPECT_NE(err.str().find("-DSQLITEX_BCVFS=ON"), std::string::npos);
+#endif
+}
 
 } // namespace

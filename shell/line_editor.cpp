@@ -3,11 +3,15 @@
 #include "formatter.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -86,6 +90,17 @@ void LineBuffer::insert_utf8(std::string_view utf8) {
     }
     text_.insert(cursor_, utf8);
     cursor_ += utf8.size();
+}
+
+void LineBuffer::replace_range(std::size_t start_bytes, std::size_t end_bytes,
+                               std::string_view replacement) {
+    start_bytes = std::min(start_bytes, text_.size());
+    end_bytes = std::min(end_bytes, text_.size());
+    if (end_bytes < start_bytes) {
+        end_bytes = start_bytes;
+    }
+    text_.replace(start_bytes, end_bytes - start_bytes, replacement);
+    cursor_ = start_bytes + replacement.size();
 }
 
 bool LineBuffer::move_left() noexcept {
@@ -206,6 +221,333 @@ std::optional<std::string> SessionHistory::navigate_down() {
     return restored;
 }
 
+namespace {
+
+std::filesystem::path utf8_history_path(std::string_view utf8) {
+    return std::filesystem::path(std::u8string_view(
+        reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
+}
+
+std::string encode_history_entry(std::string_view entry) {
+    std::string out;
+    out.reserve(entry.size());
+    for (char ch : entry) {
+        if (ch == '\\') {
+            out += "\\\\";
+        } else if (ch == '\n') {
+            out += "\\n";
+        } else if (ch == '\r') {
+            out += "\\r";
+        } else {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+std::string decode_history_entry(std::string_view encoded) {
+    std::string out;
+    out.reserve(encoded.size());
+    for (std::size_t i = 0; i < encoded.size(); ++i) {
+        if (encoded[i] == '\\' && i + 1 < encoded.size()) {
+            char const next = encoded[i + 1];
+            if (next == '\\') {
+                out.push_back('\\');
+                ++i;
+                continue;
+            }
+            if (next == 'n') {
+                out.push_back('\n');
+                ++i;
+                continue;
+            }
+            if (next == 'r') {
+                out.push_back('\r');
+                ++i;
+                continue;
+            }
+        }
+        out.push_back(encoded[i]);
+    }
+    return out;
+}
+
+constexpr auto kHighlightKeywords = std::to_array<std::string_view>({
+    "ALTER",   "AND",    "AS",      "ASC",        "BEGIN",     "BETWEEN",
+    "BY",      "CASE",   "CHECK",   "COLLATE",    "COMMIT",    "CREATE",
+    "DEFAULT", "DELETE", "DESC",    "DISTINCT",   "DROP",      "ELSE",
+    "END",     "EXISTS", "EXPLAIN", "FOREIGN",    "FROM",      "GROUP",
+    "HAVING",  "IN",     "INDEX",   "INNER",      "INSERT",    "INTO",
+    "IS",      "JOIN",   "KEY",     "LEFT",       "LIKE",      "LIMIT",
+    "NOT",     "NULL",   "OFFSET",  "ON",         "OR",        "ORDER",
+    "OUTER",   "PRAGMA", "PRIMARY", "REFERENCES", "RETURNING", "ROLLBACK",
+    "SELECT",  "SET",    "TABLE",   "THEN",       "TRIGGER",   "UNION",
+    "UPDATE",  "VALUES", "VIEW",    "WHEN",       "WHERE",
+});
+
+bool is_sql_keyword(std::string_view word) noexcept {
+    if (word.empty() || word.size() > 16) {
+        return false;
+    }
+    std::string upper(word);
+    for (char& ch : upper) {
+        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    }
+    return std::binary_search(kHighlightKeywords.begin(),
+                              kHighlightKeywords.end(),
+                              std::string_view(upper));
+}
+
+bool is_ident_char(char ch) noexcept {
+    auto const u = static_cast<unsigned char>(ch);
+    return std::isalnum(u) != 0 || ch == '_';
+}
+
+std::size_t find_token_start(std::string_view text,
+                             std::size_t cursor) noexcept {
+    std::size_t pos = std::min(cursor, text.size());
+    while (pos > 0) {
+        char const c = text[pos - 1];
+        if (std::isspace(static_cast<unsigned char>(c)) || c == ',' ||
+            c == '(' || c == ')' || c == ';') {
+            break;
+        }
+        --pos;
+    }
+    return pos;
+}
+
+} // namespace
+
+bool SessionHistory::load_from_file(std::string_view path) {
+    if (path.empty()) {
+        return false;
+    }
+    std::ifstream in(utf8_history_path(path));
+    if (!in) {
+        return false;
+    }
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        add(decode_history_entry(line));
+    }
+    return true;
+}
+
+bool SessionHistory::save_to_file(std::string_view path) const {
+    if (path.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    auto const target = utf8_history_path(path);
+    if (target.has_parent_path()) {
+        std::filesystem::create_directories(target.parent_path(), ec);
+    }
+    auto tmp = target;
+    tmp += ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            return false;
+        }
+        for (const auto& entry : entries_) {
+            out << encode_history_entry(entry) << '\n';
+            if (!out.good()) {
+                return false;
+            }
+        }
+        out.flush();
+        if (!out.good()) {
+            return false;
+        }
+    }
+    std::filesystem::rename(tmp, target, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    return true;
+}
+
+std::optional<std::string> default_history_path() {
+    if (const char* env_hist = std::getenv("SQLITEX_HISTORY");
+        env_hist != nullptr) {
+        if (env_hist[0] == '\0') {
+            return std::nullopt;
+        }
+        return std::string(env_hist);
+    }
+#ifdef _WIN32
+    const char* home = std::getenv("USERPROFILE");
+#else
+    const char* home = std::getenv("HOME");
+#endif
+    if (home == nullptr || home[0] == '\0') {
+        return std::nullopt;
+    }
+    std::filesystem::path p = utf8_history_path(home) / ".sqlitex_history";
+    auto const u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+std::string highlight_sql_line(std::string_view line) {
+    static constexpr std::string_view kReset = "\x1b[0m";
+    static constexpr std::string_view kKeyword = "\x1b[1;34m";
+    static constexpr std::string_view kString = "\x1b[32m";
+    static constexpr std::string_view kNumber = "\x1b[33m";
+    static constexpr std::string_view kComment = "\x1b[90m";
+    static constexpr std::string_view kDotCmd = "\x1b[36m";
+
+    std::string out;
+    out.reserve(line.size() + 32);
+
+    std::size_t i = 0;
+    std::size_t const n = line.size();
+
+    // Leading whitespace
+    while (i < n && std::isspace(static_cast<unsigned char>(line[i]))) {
+        out.push_back(line[i++]);
+    }
+
+    // Highlight leading dot-command token
+    if (i < n && line[i] == '.') {
+        std::size_t const start = i;
+        while (i < n && !std::isspace(static_cast<unsigned char>(line[i]))) {
+            ++i;
+        }
+        out.append(kDotCmd);
+        out.append(line.substr(start, i - start));
+        out.append(kReset);
+        out.append(line.substr(i));
+        return out;
+    }
+
+    while (i < n) {
+        char const c = line[i];
+
+        // Line comment --
+        if (c == '-' && i + 1 < n && line[i + 1] == '-') {
+            out.append(kComment);
+            out.append(line.substr(i));
+            out.append(kReset);
+            break;
+        }
+
+        // Block comment /* ... */
+        if (c == '/' && i + 1 < n && line[i + 1] == '*') {
+            std::size_t const start = i;
+            i += 2;
+            while (i + 1 < n && !(line[i] == '*' && line[i + 1] == '/')) {
+                ++i;
+            }
+            if (i + 1 < n) {
+                i += 2;
+            } else {
+                i = n;
+            }
+            out.append(kComment);
+            out.append(line.substr(start, i - start));
+            out.append(kReset);
+            continue;
+        }
+
+        // Single-quoted SQL string
+        if (c == '\'') {
+            std::size_t const start = i++;
+            while (i < n) {
+                if (line[i] == '\'') {
+                    ++i;
+                    if (i < n && line[i] == '\'') {
+                        ++i;
+                        continue;
+                    }
+                    break;
+                }
+                ++i;
+            }
+            out.append(kString);
+            out.append(line.substr(start, i - start));
+            out.append(kReset);
+            continue;
+        }
+
+        // Numeric literal
+        if (std::isdigit(static_cast<unsigned char>(c))) {
+            std::size_t const start = i++;
+            while (i < n &&
+                   (std::isdigit(static_cast<unsigned char>(line[i])) ||
+                    line[i] == '.')) {
+                ++i;
+            }
+            out.append(kNumber);
+            out.append(line.substr(start, i - start));
+            out.append(kReset);
+            continue;
+        }
+
+        // Identifier or keyword
+        if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
+            std::size_t const start = i++;
+            while (i < n && is_ident_char(line[i])) {
+                ++i;
+            }
+            std::string_view const word = line.substr(start, i - start);
+            if (is_sql_keyword(word)) {
+                out.append(kKeyword);
+                out.append(word);
+                out.append(kReset);
+            } else {
+                out.append(word);
+            }
+            continue;
+        }
+
+        out.push_back(line[i++]);
+    }
+
+    return out;
+}
+
+bool apply_completion(LineBuffer& buf,
+                      const std::vector<std::string>& candidates) {
+    if (candidates.empty()) {
+        return false;
+    }
+
+    std::size_t const cursor = buf.cursor_bytes();
+    std::size_t const start = find_token_start(buf.text(), cursor);
+    std::string_view const current =
+        std::string_view(buf.text()).substr(start, cursor - start);
+
+    if (candidates.size() == 1) {
+        if (candidates[0] == current) {
+            return false;
+        }
+        buf.replace_range(start, cursor, candidates[0]);
+        return true;
+    }
+
+    // Compute longest common prefix among all candidates.
+    std::string_view lcp = candidates[0];
+    for (std::size_t i = 1; i < candidates.size(); ++i) {
+        std::size_t len = 0;
+        std::size_t const limit = std::min(lcp.size(), candidates[i].size());
+        while (len < limit && lcp[len] == candidates[i][len]) {
+            ++len;
+        }
+        lcp = lcp.substr(0, len);
+    }
+
+    if (lcp.size() > current.size()) {
+        buf.replace_range(start, cursor, lcp);
+        return true;
+    }
+    return false;
+}
+
 #ifdef _WIN32
 
 namespace {
@@ -249,8 +591,9 @@ struct WinConsoleGuard {
     UINT orig_in_cp = 0;
     UINT orig_out_cp = 0;
     bool active = false;
+    bool vt_enabled = false;
 
-    WinConsoleGuard() {
+    WinConsoleGuard(bool want_vt) {
         in_handle = GetStdHandle(STD_INPUT_HANDLE);
         out_handle = GetStdHandle(STD_OUTPUT_HANDLE);
         if (in_handle == INVALID_HANDLE_VALUE ||
@@ -269,6 +612,13 @@ struct WinConsoleGuard {
             ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
         if (!SetConsoleMode(in_handle, new_in_mode)) {
             return;
+        }
+        if (want_vt) {
+            DWORD const new_out =
+                orig_out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+            if (SetConsoleMode(out_handle, new_out)) {
+                vt_enabled = true;
+            }
         }
         SetConsoleCP(CP_UTF8);
         SetConsoleOutputCP(CP_UTF8);
@@ -299,7 +649,8 @@ void write_console_utf8(HANDLE out_handle, std::string_view text) {
 }
 
 void render_win_line(HANDLE out_handle, SHORT start_y, std::string_view prompt,
-                     const LineBuffer& buf, std::size_t& prev_display_len) {
+                     const LineBuffer& buf, std::size_t& prev_display_len,
+                     const HighlightCallback& highlighter, bool vt_enabled) {
     CONSOLE_SCREEN_BUFFER_INFO csbi{};
     if (!GetConsoleScreenBufferInfo(out_handle, &csbi)) {
         return;
@@ -308,10 +659,12 @@ void render_win_line(HANDLE out_handle, SHORT start_y, std::string_view prompt,
     COORD origin{0, start_y};
     SetConsoleCursorPosition(out_handle, origin);
 
+    std::string const rendered =
+        (vt_enabled && highlighter) ? highlighter(buf.text()) : buf.text();
     std::string combined;
-    combined.reserve(prompt.size() + buf.text().size());
+    combined.reserve(prompt.size() + rendered.size());
     combined.append(prompt);
-    combined.append(buf.text());
+    combined.append(rendered);
     write_console_utf8(out_handle, combined);
 
     std::size_t const cur_len =
@@ -351,7 +704,7 @@ ReadStatus Terminal::read_line(std::string_view prompt, std::string& out_line) {
     out_line.clear();
     history_.reset_navigation();
 
-    WinConsoleGuard guard;
+    WinConsoleGuard guard(static_cast<bool>(highlighter_));
     if (!guard.active) {
         return ReadStatus::Error;
     }
@@ -360,12 +713,16 @@ ReadStatus Terminal::read_line(std::string_view prompt, std::string& out_line) {
     if (!GetConsoleScreenBufferInfo(guard.out_handle, &csbi)) {
         return ReadStatus::Error;
     }
-    SHORT const start_y = csbi.dwCursorPosition.Y;
+    SHORT start_y = csbi.dwCursorPosition.Y;
 
     LineBuffer buf;
     std::size_t prev_len = 0;
     wchar_t pending_high_surrogate = 0;
-    render_win_line(guard.out_handle, start_y, prompt, buf, prev_len);
+    auto redraw = [&]() {
+        render_win_line(guard.out_handle, start_y, prompt, buf, prev_len,
+                        highlighter_, guard.vt_enabled);
+    };
+    redraw();
 
     for (;;) {
         INPUT_RECORD rec{};
@@ -394,36 +751,31 @@ ReadStatus Terminal::read_line(std::string_view prompt, std::string& out_line) {
                 return ReadStatus::Eof;
             }
             if (vk == 'D' && buf.del()) {
-                render_win_line(guard.out_handle, start_y, prompt, buf,
-                                prev_len);
+                redraw();
             }
             continue;
         }
         if (ctrl && vk == 'A') {
             if (buf.move_home()) {
-                render_win_line(guard.out_handle, start_y, prompt, buf,
-                                prev_len);
+                redraw();
             }
             continue;
         }
         if (ctrl && vk == 'E') {
             if (buf.move_end()) {
-                render_win_line(guard.out_handle, start_y, prompt, buf,
-                                prev_len);
+                redraw();
             }
             continue;
         }
         if (ctrl && vk == 'U') {
             if (buf.kill_to_start()) {
-                render_win_line(guard.out_handle, start_y, prompt, buf,
-                                prev_len);
+                redraw();
             }
             continue;
         }
         if (ctrl && vk == 'K') {
             if (buf.kill_to_end()) {
-                render_win_line(guard.out_handle, start_y, prompt, buf,
-                                prev_len);
+                redraw();
             }
             continue;
         }
@@ -433,54 +785,68 @@ ReadStatus Terminal::read_line(std::string_view prompt, std::string& out_line) {
             write_console_utf8(guard.out_handle, "\r\n");
             out_line = buf.text();
             return ReadStatus::Line;
+        case VK_TAB:
+            if (completer_) {
+                auto candidates = completer_(buf.text(), buf.cursor_bytes());
+                if (apply_completion(buf, candidates)) {
+                    redraw();
+                } else if (candidates.size() > 1) {
+                    write_console_utf8(guard.out_handle, "\r\n");
+                    for (std::size_t i = 0; i < candidates.size(); ++i) {
+                        if (i > 0) {
+                            write_console_utf8(guard.out_handle, "  ");
+                        }
+                        write_console_utf8(guard.out_handle, candidates[i]);
+                    }
+                    write_console_utf8(guard.out_handle, "\r\n");
+                    if (GetConsoleScreenBufferInfo(guard.out_handle, &csbi)) {
+                        start_y = csbi.dwCursorPosition.Y;
+                    }
+                    prev_len = 0;
+                    redraw();
+                }
+            }
+            continue;
         case VK_LEFT:
             if (buf.move_left()) {
-                render_win_line(guard.out_handle, start_y, prompt, buf,
-                                prev_len);
+                redraw();
             }
             continue;
         case VK_RIGHT:
             if (buf.move_right()) {
-                render_win_line(guard.out_handle, start_y, prompt, buf,
-                                prev_len);
+                redraw();
             }
             continue;
         case VK_HOME:
             if (buf.move_home()) {
-                render_win_line(guard.out_handle, start_y, prompt, buf,
-                                prev_len);
+                redraw();
             }
             continue;
         case VK_END:
             if (buf.move_end()) {
-                render_win_line(guard.out_handle, start_y, prompt, buf,
-                                prev_len);
+                redraw();
             }
             continue;
         case VK_BACK:
             if (buf.backspace()) {
-                render_win_line(guard.out_handle, start_y, prompt, buf,
-                                prev_len);
+                redraw();
             }
             continue;
         case VK_DELETE:
             if (buf.del()) {
-                render_win_line(guard.out_handle, start_y, prompt, buf,
-                                prev_len);
+                redraw();
             }
             continue;
         case VK_UP:
             if (auto prev = history_.navigate_up(buf.text())) {
                 buf.set(std::move(*prev));
-                render_win_line(guard.out_handle, start_y, prompt, buf,
-                                prev_len);
+                redraw();
             }
             continue;
         case VK_DOWN:
             if (auto next = history_.navigate_down()) {
                 buf.set(std::move(*next));
-                render_win_line(guard.out_handle, start_y, prompt, buf,
-                                prev_len);
+                redraw();
             }
             continue;
         default:
@@ -495,14 +861,14 @@ ReadStatus Terminal::read_line(std::string_view prompt, std::string& out_line) {
             wchar_t pair[2] = {pending_high_surrogate, wc};
             pending_high_surrogate = 0;
             buf.insert_utf8(wide_to_utf8(std::wstring_view(pair, 2)));
-            render_win_line(guard.out_handle, start_y, prompt, buf, prev_len);
+            redraw();
             continue;
         }
         pending_high_surrogate = 0;
 
         if (wc >= 0x20) {
             buf.insert_utf8(wide_to_utf8(std::wstring_view(&wc, 1)));
-            render_win_line(guard.out_handle, start_y, prompt, buf, prev_len);
+            redraw();
         }
     }
 }
@@ -564,12 +930,15 @@ struct PosixRawModeGuard {
     }
 };
 
-void render_posix_line(std::string_view prompt, const LineBuffer& buf) {
+void render_posix_line(std::string_view prompt, const LineBuffer& buf,
+                       const HighlightCallback& highlighter) {
+    std::string const rendered =
+        highlighter ? highlighter(buf.text()) : buf.text();
     std::string out;
-    out.reserve(prompt.size() + buf.text().size() + 32);
+    out.reserve(prompt.size() + rendered.size() + 32);
     out.push_back('\r');
     out.append(prompt);
-    out.append(buf.text());
+    out.append(rendered);
     out.append("\x1b[K");
 
     std::size_t const total_cp = utf8_codepoint_count(buf.text());
@@ -614,7 +983,8 @@ ReadStatus Terminal::read_line(std::string_view prompt, std::string& out_line) {
     }
 
     LineBuffer buf;
-    render_posix_line(prompt, buf);
+    auto redraw = [&]() { render_posix_line(prompt, buf, highlighter_); };
+    redraw();
 
     for (;;) {
         unsigned char b = 0;
@@ -632,6 +1002,25 @@ ReadStatus Terminal::read_line(std::string_view prompt, std::string& out_line) {
             out_line = buf.text();
             return ReadStatus::Line;
         }
+        if (b == '\t') {
+            if (completer_) {
+                auto candidates = completer_(buf.text(), buf.cursor_bytes());
+                if (apply_completion(buf, candidates)) {
+                    redraw();
+                } else if (candidates.size() > 1) {
+                    write_all(STDOUT_FILENO, "\n");
+                    for (std::size_t i = 0; i < candidates.size(); ++i) {
+                        if (i > 0) {
+                            write_all(STDOUT_FILENO, "  ");
+                        }
+                        write_all(STDOUT_FILENO, candidates[i]);
+                    }
+                    write_all(STDOUT_FILENO, "\n");
+                    redraw();
+                }
+            }
+            continue;
+        }
         if (b == 3) { // Ctrl-C
             write_all(STDOUT_FILENO, "^C\n");
             return ReadStatus::Interrupted;
@@ -642,37 +1031,37 @@ ReadStatus Terminal::read_line(std::string_view prompt, std::string& out_line) {
                 return ReadStatus::Eof;
             }
             if (buf.del()) {
-                render_posix_line(prompt, buf);
+                redraw();
             }
             continue;
         }
         if (b == 127 || b == 8) { // Backspace
             if (buf.backspace()) {
-                render_posix_line(prompt, buf);
+                redraw();
             }
             continue;
         }
         if (b == 1) { // Ctrl-A
             if (buf.move_home()) {
-                render_posix_line(prompt, buf);
+                redraw();
             }
             continue;
         }
         if (b == 5) { // Ctrl-E
             if (buf.move_end()) {
-                render_posix_line(prompt, buf);
+                redraw();
             }
             continue;
         }
         if (b == 21) { // Ctrl-U
             if (buf.kill_to_start()) {
-                render_posix_line(prompt, buf);
+                redraw();
             }
             continue;
         }
         if (b == 11) { // Ctrl-K
             if (buf.kill_to_end()) {
-                render_posix_line(prompt, buf);
+                redraw();
             }
             continue;
         }
@@ -693,13 +1082,13 @@ ReadStatus Terminal::read_line(std::string_view prompt, std::string& out_line) {
                     }
                     if (seq2 == '~') {
                         if (seq1 == '3' && buf.del()) {
-                            render_posix_line(prompt, buf);
+                            redraw();
                         } else if ((seq1 == '1' || seq1 == '7') &&
                                    buf.move_home()) {
-                            render_posix_line(prompt, buf);
+                            redraw();
                         } else if ((seq1 == '4' || seq1 == '8') &&
                                    buf.move_end()) {
-                            render_posix_line(prompt, buf);
+                            redraw();
                         }
                     }
                 } else {
@@ -707,33 +1096,33 @@ ReadStatus Terminal::read_line(std::string_view prompt, std::string& out_line) {
                     case 'A':
                         if (auto prev = history_.navigate_up(buf.text())) {
                             buf.set(std::move(*prev));
-                            render_posix_line(prompt, buf);
+                            redraw();
                         }
                         break;
                     case 'B':
                         if (auto next = history_.navigate_down()) {
                             buf.set(std::move(*next));
-                            render_posix_line(prompt, buf);
+                            redraw();
                         }
                         break;
                     case 'C':
                         if (buf.move_right()) {
-                            render_posix_line(prompt, buf);
+                            redraw();
                         }
                         break;
                     case 'D':
                         if (buf.move_left()) {
-                            render_posix_line(prompt, buf);
+                            redraw();
                         }
                         break;
                     case 'H':
                         if (buf.move_home()) {
-                            render_posix_line(prompt, buf);
+                            redraw();
                         }
                         break;
                     case 'F':
                         if (buf.move_end()) {
-                            render_posix_line(prompt, buf);
+                            redraw();
                         }
                         break;
                     default:
@@ -746,9 +1135,9 @@ ReadStatus Terminal::read_line(std::string_view prompt, std::string& out_line) {
                     continue;
                 }
                 if (seq1 == 'H' && buf.move_home()) {
-                    render_posix_line(prompt, buf);
+                    redraw();
                 } else if (seq1 == 'F' && buf.move_end()) {
-                    render_posix_line(prompt, buf);
+                    redraw();
                 }
             }
             continue;
@@ -769,7 +1158,7 @@ ReadStatus Terminal::read_line(std::string_view prompt, std::string& out_line) {
             utf8.push_back(static_cast<char>(cont));
         }
         buf.insert_utf8(sanitize_utf8(utf8));
-        render_posix_line(prompt, buf);
+        redraw();
     }
 }
 

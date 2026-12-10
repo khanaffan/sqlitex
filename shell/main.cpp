@@ -8,6 +8,7 @@
 
 #include <cctype>
 #include <csignal>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -121,11 +122,44 @@ std::vector<std::string> collect_utf8_args(int argc, char* argv[]) {
 
 #endif
 
-int run_interactive(sqlitex::shell::ShellEngine& engine) {
+int run_interactive(sqlitex::shell::ShellEngine& engine,
+                    const sqlitex::shell::CliOptions& opts) {
     std::cout << sqlitex::shell::format_version()
               << "Type \".help\" for usage hints.\n";
 
     sqlitex::shell::Terminal term;
+    term.set_completer([&engine](std::string_view line, std::size_t cursor) {
+        return engine.complete_input(line, cursor);
+    });
+
+    bool const no_color_env = []() {
+        const char* val = std::getenv("NO_COLOR");
+        return val != nullptr && val[0] != '\0';
+    }();
+    if (!opts.no_color && !no_color_env) {
+        term.set_highlighter(sqlitex::shell::highlight_sql_line);
+    }
+
+    std::optional<std::string> history_path;
+    if (!opts.no_history) {
+        history_path = opts.history_file.has_value()
+                           ? opts.history_file
+                           : sqlitex::shell::default_history_path();
+        if (history_path && !history_path->empty()) {
+            (void)term.load_history(*history_path);
+        }
+    }
+
+    struct HistorySaveGuard {
+        const sqlitex::shell::Terminal& term;
+        const std::optional<std::string>& path;
+        ~HistorySaveGuard() {
+            if (path && !path->empty()) {
+                (void)term.save_history(*path);
+            }
+        }
+    } const save_guard{term, history_path};
+
     std::string sql_buffer;
 
     for (;;) {
@@ -221,7 +255,8 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    sqlitex::shell::ShellEngine engine(db, opts.mode, std::cout, std::cerr);
+    sqlitex::shell::ShellEngine engine(db, opts.mode, std::cout, std::cerr,
+                                       opts.show_headers, opts.show_timer);
 
     if (!opts.commands.empty()) {
         for (const auto& cmd : opts.commands) {
@@ -236,5 +271,5 @@ int main(int argc, char* argv[]) {
         return engine.run_stream(std::cin);
     }
 
-    return run_interactive(engine);
+    return run_interactive(engine, opts);
 }

@@ -97,7 +97,7 @@ void write_table_separator(std::ostream& out,
 }
 
 bool write_table_result(sqlitex::Statement& stmt, std::ostream& out,
-                        std::size_t sample_rows) {
+                        std::size_t sample_rows, bool show_headers) {
     int const cols = stmt.column_count();
     std::vector<std::string> headers;
     headers.reserve(static_cast<std::size_t>(cols));
@@ -106,7 +106,8 @@ bool write_table_result(sqlitex::Statement& stmt, std::ostream& out,
 
     for (int i = 0; i < cols; ++i) {
         headers.push_back(escape_table_cell(stmt.column_name(i)));
-        widths.push_back(utf8_codepoint_count(headers.back()));
+        widths.push_back(show_headers ? utf8_codepoint_count(headers.back())
+                                      : 0);
     }
 
     std::size_t const cap = std::max<std::size_t>(sample_rows, 1);
@@ -119,8 +120,10 @@ bool write_table_result(sqlitex::Statement& stmt, std::ostream& out,
             return out.good();
         }
         header_printed = true;
-        write_table_row(out, headers, widths);
-        write_table_separator(out, widths);
+        if (show_headers) {
+            write_table_row(out, headers, widths);
+            write_table_separator(out, widths);
+        }
         for (const auto& row : buffered) {
             write_table_row(out, row, widths);
             if (!out.good()) {
@@ -161,17 +164,20 @@ bool write_table_result(sqlitex::Statement& stmt, std::ostream& out,
     return flush_header_and_buffer();
 }
 
-bool write_csv_result(sqlitex::Statement& stmt, std::ostream& out) {
+bool write_csv_result(sqlitex::Statement& stmt, std::ostream& out,
+                      bool show_headers) {
     int const cols = stmt.column_count();
-    for (int i = 0; i < cols; ++i) {
-        if (i > 0) {
-            out.put(',');
+    if (show_headers) {
+        for (int i = 0; i < cols; ++i) {
+            if (i > 0) {
+                out.put(',');
+            }
+            write_csv_field(out, sanitize_utf8(stmt.column_name(i)));
         }
-        write_csv_field(out, sanitize_utf8(stmt.column_name(i)));
-    }
-    out.put('\n');
-    if (!out.good()) {
-        return false;
+        out.put('\n');
+        if (!out.good()) {
+            return false;
+        }
     }
 
     while (stmt.step()) {
@@ -437,8 +443,139 @@ void write_json_string(std::ostream& out, std::string_view text) {
     out.put('"');
 }
 
+std::string quote_sql_identifier(std::string_view ident) {
+    std::string out;
+    out.reserve(ident.size() + 2);
+    out.push_back('"');
+    for (char ch : ident) {
+        if (ch == '"') {
+            out += "\"\"";
+        } else {
+            out.push_back(ch);
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string format_sql_literal(sqlitex::Statement& stmt, int col) {
+    switch (stmt.column_type(col)) {
+    case sqlitex::Value::Type::Null:
+        return "NULL";
+    case sqlitex::Value::Type::Integer:
+        return format_int64(stmt.column_int64(col));
+    case sqlitex::Value::Type::Float: {
+        double const v = stmt.column_double(col);
+        if (std::isnan(v)) {
+            return "NULL";
+        }
+        if (std::isinf(v)) {
+            return std::signbit(v) ? "-9.0e999" : "9.0e999";
+        }
+        return format_finite_double(v);
+    }
+    case sqlitex::Value::Type::Text: {
+        std::string_view const text = stmt.column_text(col);
+        std::string out;
+        out.reserve(text.size() + 2);
+        out.push_back('\'');
+        for (char ch : text) {
+            if (ch == '\'') {
+                out += "''";
+            } else if (ch == '\0') {
+                out += "'||char(0)||'";
+            } else {
+                out.push_back(ch);
+            }
+        }
+        out.push_back('\'');
+        return out;
+    }
+    case sqlitex::Value::Type::Blob:
+        return format_blob_hex_literal(stmt.column_blob(col));
+    }
+    return "NULL";
+}
+
+bool read_csv_row(std::istream& in, std::vector<std::string>& row,
+                  std::string& error) {
+    row.clear();
+    error.clear();
+
+    int first = in.peek();
+    if (first == std::char_traits<char>::eof()) {
+        return false;
+    }
+
+    std::string field;
+    bool in_quotes = false;
+    bool at_field_start = true;
+    bool saw_any = false;
+
+    while (true) {
+        int const ch = in.get();
+        if (ch == std::char_traits<char>::eof()) {
+            if (in_quotes) {
+                error = "Unterminated quoted CSV field";
+                return false;
+            }
+            if (saw_any) {
+                row.push_back(std::move(field));
+                return true;
+            }
+            return false;
+        }
+        saw_any = true;
+        char const c = static_cast<char>(ch);
+
+        if (in_quotes) {
+            if (c == '"') {
+                if (in.peek() == '"') {
+                    (void)in.get();
+                    field.push_back('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push_back(c);
+            }
+            continue;
+        }
+
+        if (at_field_start && c == '"') {
+            in_quotes = true;
+            at_field_start = false;
+            continue;
+        }
+
+        if (c == ',') {
+            row.push_back(std::move(field));
+            field.clear();
+            at_field_start = true;
+            continue;
+        }
+
+        if (c == '\r') {
+            if (in.peek() == '\n') {
+                (void)in.get();
+            }
+            row.push_back(std::move(field));
+            return true;
+        }
+
+        if (c == '\n') {
+            row.push_back(std::move(field));
+            return true;
+        }
+
+        field.push_back(c);
+        at_field_start = false;
+    }
+}
+
 bool write_result_set(sqlitex::Statement& stmt, OutputMode mode,
-                      std::ostream& out, std::size_t table_sample_rows) {
+                      std::ostream& out, std::size_t table_sample_rows,
+                      bool show_headers) {
     if (stmt.column_count() == 0) {
         while (stmt.step()) {
         }
@@ -447,9 +584,9 @@ bool write_result_set(sqlitex::Statement& stmt, OutputMode mode,
 
     switch (mode) {
     case OutputMode::Table:
-        return write_table_result(stmt, out, table_sample_rows);
+        return write_table_result(stmt, out, table_sample_rows, show_headers);
     case OutputMode::Csv:
-        return write_csv_result(stmt, out);
+        return write_csv_result(stmt, out, show_headers);
     case OutputMode::Json:
         return write_json_result(stmt, out);
     }
