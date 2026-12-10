@@ -2,6 +2,7 @@
 
 #include "formatter.h"
 
+#include <sqlitex/backup.h>
 #include <sqlitex/error.h>
 #include <sqlitex/prefetch.h>
 #include <sqlitex/sqlite.h>
@@ -20,6 +21,7 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -145,11 +147,81 @@ bool iequals_prefix(std::string_view candidate,
 
 constexpr std::size_t kMaxReadDepth = 16;
 
-constexpr std::array<std::string_view, 15> kDotCommands = {
-    ".bcv",  ".databases", ".dump",    ".exit",   ".headers",
-    ".help", ".import",    ".indexes", ".mode",   ".open",
-    ".quit", ".read",      ".schema",  ".tables", ".timer",
+constexpr auto kDotCommands = std::to_array<std::string_view>({
+    ".backup",  ".bcv",     ".databases", ".dump",   ".eqp",     ".exit",
+    ".explain", ".headers", ".help",      ".import", ".indexes", ".mode",
+    ".once",    ".open",    ".output",    ".plan",   ".quit",    ".read",
+    ".restore", ".schema",  ".tables",    ".timer",
+});
+
+struct StmtStatusSnapshot {
+    int fullscan_steps = 0;
+    int sorts = 0;
+    int autoindex = 0;
+    int vm_steps = 0;
+    int filter_hit = 0;
+    int filter_miss = 0;
+    int mem_used = 0;
 };
+
+StmtStatusSnapshot capture_stmt_status(sqlitex::Statement& stmt) noexcept {
+    StmtStatusSnapshot s;
+    s.fullscan_steps = stmt.status(sqlitex::StmtStatusOp::FullscanStep);
+    s.sorts = stmt.status(sqlitex::StmtStatusOp::Sort);
+    s.autoindex = stmt.status(sqlitex::StmtStatusOp::AutoIndex);
+    s.vm_steps = stmt.status(sqlitex::StmtStatusOp::VmStep);
+    s.filter_hit = stmt.status(sqlitex::StmtStatusOp::FilterHit);
+    s.filter_miss = stmt.status(sqlitex::StmtStatusOp::FilterMiss);
+    s.mem_used = stmt.status(sqlitex::StmtStatusOp::MemUsed);
+    return s;
+}
+
+void write_stmt_status_summary(const StmtStatusSnapshot& s,
+                               std::optional<std::size_t> rows_returned,
+                               double elapsed_ms, std::ostream& os) {
+    os << "Stats:";
+    if (rows_returned.has_value()) {
+        os << " rows=" << *rows_returned << ',';
+    }
+    os << " fullscan_steps=" << s.fullscan_steps << ", sorts=" << s.sorts
+       << ", autoindex=" << s.autoindex << ", vm_steps=" << s.vm_steps
+       << ", mem_used=" << s.mem_used << "B";
+    if (s.filter_hit > 0 || s.filter_miss > 0) {
+        os << ", bloom_hit=" << s.filter_hit
+           << ", bloom_miss=" << s.filter_miss;
+    }
+    std::ostringstream ts;
+    ts << std::fixed << std::setprecision(3) << elapsed_ms;
+    os << ", time=" << ts.str() << "ms\n";
+}
+
+std::vector<QueryPlanRow> collect_query_plan(sqlitex::Statement& stmt) {
+    auto const prev_mode = stmt.explain_mode();
+    std::vector<QueryPlanRow> rows;
+    stmt.reset();
+    stmt.set_explain(sqlitex::ExplainMode::QueryPlan);
+    try {
+        while (stmt.step()) {
+            QueryPlanRow row;
+            if (stmt.column_count() >= 4) {
+                row.id = stmt.column_int(0);
+                row.parent = stmt.column_int(1);
+                row.detail = std::string(stmt.column_text(3));
+            }
+            rows.push_back(std::move(row));
+        }
+        stmt.reset();
+        stmt.set_explain(prev_mode);
+    } catch (...) {
+        try {
+            stmt.reset();
+            stmt.set_explain(prev_mode);
+        } catch (...) {
+        }
+        throw;
+    }
+    return rows;
+}
 
 constexpr std::array<std::string_view, 10> kBcvSubcommands = {
     "attach",   "detach", "init",   "open",   "poll",
@@ -194,17 +266,19 @@ bool is_interrupt_requested() noexcept {
 
 ShellEngine::ShellEngine(sqlitex::Database& db, OutputMode mode,
                          std::ostream& out, std::ostream& err,
-                         bool show_headers, bool show_timer)
+                         bool show_headers, bool show_timer, EqpMode eqp_mode)
     : db_(db),
       mode_(mode),
       out_(out),
       err_(err),
       show_headers_(show_headers),
-      show_timer_(show_timer) {
+      show_timer_(show_timer),
+      eqp_mode_(eqp_mode) {
     attach_progress_handler();
 }
 
 ShellEngine::~ShellEngine() {
+    reset_output_file();
     try {
         if (static_cast<bool>(db_)) {
             db_.set_progress_handler(0, nullptr);
@@ -218,6 +292,28 @@ ShellEngine::~ShellEngine() {
     bcvfs_.reset();
 }
 
+std::ostream& ShellEngine::active_out() noexcept {
+    return output_file_ ? static_cast<std::ostream&>(*output_file_) : out_;
+}
+
+void ShellEngine::reset_output_file() noexcept {
+    if (output_file_) {
+        try {
+            output_file_->flush();
+            output_file_->close();
+        } catch (...) {
+        }
+        output_file_.reset();
+    }
+    output_once_ = false;
+}
+
+void ShellEngine::finish_once_output() noexcept {
+    if (output_once_) {
+        reset_output_file();
+    }
+}
+
 void ShellEngine::attach_progress_handler() {
     if (static_cast<bool>(db_)) {
         db_.set_progress_handler(1000,
@@ -226,6 +322,14 @@ void ShellEngine::attach_progress_handler() {
 }
 
 bool ShellEngine::execute_sql(std::string_view sql) {
+    struct OnceGuard {
+        ShellEngine* self;
+        ~OnceGuard() {
+            self->finish_once_output();
+        }
+    } once_guard{this};
+
+    std::ostream& target_out = active_out();
     std::string_view remaining = sql;
     while (!remaining.empty()) {
         if (is_interrupt_requested()) {
@@ -246,13 +350,73 @@ bool ShellEngine::execute_sql(std::string_view sql) {
                 continue;
             }
 
-            if (!write_result_set(stmt, mode_, out_, kDefaultTableSampleRows,
-                                  show_headers_)) {
-                err_ << "Error: failed to write output\n";
-                return false;
+            auto const stmt_explain = stmt.explain_mode();
+            if (stmt_explain == sqlitex::ExplainMode::QueryPlan &&
+                explain_format_ != ExplainFormat::Off) {
+                std::vector<QueryPlanRow> rows;
+                while (stmt.step()) {
+                    QueryPlanRow row;
+                    if (stmt.column_count() >= 4) {
+                        row.id = stmt.column_int(0);
+                        row.parent = stmt.column_int(1);
+                        row.detail = std::string(stmt.column_text(3));
+                    }
+                    rows.push_back(std::move(row));
+                }
+                if (!write_query_plan_tree(rows, target_out)) {
+                    err_ << "Error: failed to write output\n";
+                    return false;
+                }
+            } else {
+                if (stmt_explain == sqlitex::ExplainMode::Normal &&
+                    (eqp_mode_ == EqpMode::On || eqp_mode_ == EqpMode::Full)) {
+                    auto plan_rows = collect_query_plan(stmt);
+                    if (!write_query_plan_tree(plan_rows, target_out)) {
+                        err_ << "Error: failed to write output\n";
+                        return false;
+                    }
+                    if (eqp_mode_ == EqpMode::Full) {
+                        stmt.set_explain(sqlitex::ExplainMode::Explain);
+                        if (!write_result_set(stmt, OutputMode::Table,
+                                              target_out,
+                                              kDefaultTableSampleRows, true)) {
+                            err_ << "Error: failed to write output\n";
+                            return false;
+                        }
+                        stmt.reset();
+                        stmt.set_explain(sqlitex::ExplainMode::Normal);
+                    }
+                }
+
+                OutputMode const effective_mode =
+                    (stmt_explain == sqlitex::ExplainMode::Explain &&
+                     explain_format_ == ExplainFormat::On)
+                        ? OutputMode::Table
+                        : mode_;
+                if (!write_result_set(stmt, effective_mode, target_out,
+                                      kDefaultTableSampleRows, show_headers_)) {
+                    err_ << "Error: failed to write output\n";
+                    return false;
+                }
+
+                if (stmt_explain == sqlitex::ExplainMode::Normal &&
+                    eqp_mode_ == EqpMode::Stats) {
+                    auto const elapsed_ms =
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - start_time)
+                            .count();
+                    auto const scan_stats =
+                        stmt.scanstatus(sqlitex::ScanStatusFlag::Complex);
+                    auto const status_snap = capture_stmt_status(stmt);
+                    auto const plan_rows = collect_query_plan(stmt);
+                    (void)write_query_plan_tree(plan_rows, err_, scan_stats);
+                    write_stmt_status_summary(status_snap, std::nullopt,
+                                              elapsed_ms, err_);
+                }
             }
-            out_.flush();
-            if (!out_.good()) {
+
+            target_out.flush();
+            if (!target_out.good()) {
                 err_ << "Error: failed to flush output\n";
                 return false;
             }
@@ -448,6 +612,13 @@ bool ShellEngine::run_indexes_command(
 
 bool ShellEngine::run_dump_command(
     std::optional<std::string_view> table_pattern) {
+    struct OnceGuard {
+        ShellEngine* self;
+        ~OnceGuard() {
+            self->finish_once_output();
+        }
+    } once_guard{this};
+    std::ostream& out_ = active_out();
     try {
         out_ << "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n";
         if (!out_.good()) {
@@ -997,6 +1168,142 @@ bool ShellEngine::run_bcv_command(std::span<const std::string> args) {
 #endif
 }
 
+bool ShellEngine::run_plan_command(std::string_view rest) {
+    struct OnceGuard {
+        ShellEngine* self;
+        ~OnceGuard() {
+            self->finish_once_output();
+        }
+    } once_guard{this};
+
+    std::string_view sql = trim_view(rest);
+    bool analyze = false;
+    if (sql.starts_with("--analyze")) {
+        if (sql.size() == 9 ||
+            std::isspace(static_cast<unsigned char>(sql[9]))) {
+            analyze = true;
+            sql = trim_view(sql.substr(9));
+        }
+    } else if (sql.starts_with("-a")) {
+        if (sql.size() == 2 ||
+            std::isspace(static_cast<unsigned char>(sql[2]))) {
+            analyze = true;
+            sql = trim_view(sql.substr(2));
+        }
+    }
+
+    if (sql.empty()) {
+        err_ << "Error: usage: .plan [--analyze] <SQL>\n";
+        return false;
+    }
+
+    std::ostream& target_out = active_out();
+    try {
+        std::string_view tail;
+        auto stmt = db_.prepare(sql, tail);
+        if (!stmt) {
+            err_ << "Error: no SQL statement to plan\n";
+            return false;
+        }
+
+        if (!analyze) {
+            auto const plan_rows = collect_query_plan(stmt);
+            if (!write_query_plan_tree(plan_rows, target_out)) {
+                err_ << "Error: failed to write output\n";
+                return false;
+            }
+            target_out.flush();
+            return target_out.good();
+        }
+
+        auto const start_time = std::chrono::steady_clock::now();
+        std::size_t rows_returned = 0;
+        while (stmt.step()) {
+            ++rows_returned;
+        }
+        auto const elapsed_ms =
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start_time)
+                .count();
+        auto const scan_stats =
+            stmt.scanstatus(sqlitex::ScanStatusFlag::Complex);
+        auto const status_snap = capture_stmt_status(stmt);
+        auto const plan_rows = collect_query_plan(stmt);
+
+        if (!write_query_plan_tree(plan_rows, target_out, scan_stats)) {
+            err_ << "Error: failed to write output\n";
+            return false;
+        }
+        write_stmt_status_summary(status_snap, rows_returned, elapsed_ms,
+                                  target_out);
+        target_out.flush();
+        return target_out.good();
+    } catch (const sqlitex::Error& e) {
+        if (e.error_code() == sqlitex::ErrorCode::Interrupt) {
+            err_ << "Error: interrupted\n";
+        } else {
+            err_ << "Error: " << e.what() << '\n';
+        }
+        return false;
+    }
+}
+
+bool ShellEngine::run_output_command(std::optional<std::string_view> path,
+                                     bool once) {
+    if (!path.has_value() || *path == "stdout") {
+        if (once) {
+            err_ << "Error: usage: .once <file>\n";
+            return false;
+        }
+        reset_output_file();
+        return true;
+    }
+
+    auto file = std::make_unique<std::ofstream>(
+        utf8_to_path(*path), std::ios::binary | std::ios::trunc);
+    if (!file->is_open()) {
+        err_ << "Error: cannot open output file '" << *path << "'\n";
+        return false;
+    }
+
+    reset_output_file();
+    output_file_ = std::move(file);
+    output_once_ = once;
+    return true;
+}
+
+bool ShellEngine::run_backup_command(std::string_view file_path, bool restore) {
+    try {
+        sqlitex::OpenFlags const flags =
+            restore
+                ? sqlitex::OpenFlags{sqlitex::OpenFlag::ReadOnly}
+                : (sqlitex::OpenFlag::ReadWrite | sqlitex::OpenFlag::Create);
+        sqlitex::Database other(std::string(file_path), flags);
+        sqlitex::Backup backup =
+            restore ? sqlitex::Backup(db_, other) : sqlitex::Backup(other, db_);
+
+        for (;;) {
+            if (is_interrupt_requested()) {
+                err_ << "Error: interrupted\n";
+                return false;
+            }
+            auto const step_res = backup.step_nonblocking(100);
+            if (step_res == sqlitex::BackupStepResult::Done) {
+                break;
+            }
+            if (step_res == sqlitex::BackupStepResult::Busy ||
+                step_res == sqlitex::BackupStepResult::Locked) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+        }
+        backup.finish();
+        return true;
+    } catch (const sqlitex::Error& e) {
+        err_ << "Error: " << e.what() << '\n';
+        return false;
+    }
+}
+
 std::vector<std::string> ShellEngine::complete_input(std::string_view line,
                                                      std::size_t cursor) {
     cursor = std::min(cursor, line.size());
@@ -1038,6 +1345,22 @@ std::vector<std::string> ShellEngine::complete_input(std::string_view line,
     }
     if (leading == ".headers" || leading == ".timer") {
         for (std::string_view v : {"on", "off"}) {
+            if (iequals_prefix(v, prefix)) {
+                matches.emplace(v);
+            }
+        }
+        return {matches.begin(), matches.end()};
+    }
+    if (leading == ".eqp") {
+        for (std::string_view v : {"off", "on", "full", "stats"}) {
+            if (iequals_prefix(v, prefix)) {
+                matches.emplace(v);
+            }
+        }
+        return {matches.begin(), matches.end()};
+    }
+    if (leading == ".explain") {
+        for (std::string_view v : {"auto", "on", "off"}) {
             if (iequals_prefix(v, prefix)) {
                 matches.emplace(v);
             }
@@ -1108,6 +1431,21 @@ std::string ShellEngine::dot_help_text() {
         << "  .headers [on|off]       Show or set header display for "
            "table/csv\n"
         << "  .timer [on|off]         Show or set query execution timer\n"
+        << "  .eqp [off|on|full|stats]\n"
+        << "                          Show or set automatic execution plan "
+           "mode\n"
+        << "  .explain [auto|on|off]  Show or set EXPLAIN / QUERY PLAN "
+           "formatting\n"
+        << "  .plan [--analyze] <SQL> Show QUERY PLAN tree (with --analyze "
+           "runtime stats)\n"
+        << "  .output [file|stdout]   Redirect query output to a file or "
+           "stdout\n"
+        << "  .once <file>            Redirect next command/query output to a "
+           "file\n"
+        << "  .backup <file>          Save online backup of current database "
+           "to file\n"
+        << "  .restore <file>         Restore current database from backup "
+           "file\n"
         << "  .open [--readonly] [--vfs <name>] [path]\n"
         << "                          Close current database and open another\n"
         << "  .read <file>            Execute SQL and dot-commands from a "
@@ -1126,6 +1464,21 @@ std::string ShellEngine::dot_help_text() {
 }
 
 DotCommandResult ShellEngine::execute_dot_command(std::string_view line) {
+    // Handle `.plan` before dot-command tokenization so SQL quotes are
+    // preserved verbatim.
+    {
+        std::string_view const trimmed = trim_view(line);
+        if (trimmed == ".plan" ||
+            (trimmed.starts_with(".plan") && trimmed.size() > 5 &&
+             std::isspace(static_cast<unsigned char>(trimmed[5])))) {
+            std::string_view const rest =
+                trimmed.size() > 5 ? trimmed.substr(5) : std::string_view{};
+            return {run_plan_command(rest) ? DotCommandStatus::Ok
+                                           : DotCommandStatus::Error,
+                    1};
+        }
+    }
+
     auto parsed = tokenize_dot_command(line);
     if (!parsed) {
         err_ << "Error: " << parsed.error() << '\n';
@@ -1336,6 +1689,94 @@ DotCommandResult ShellEngine::execute_dot_command(std::string_view line) {
                                                     tokens.size() - 1);
         return {run_bcv_command(bcv_args) ? DotCommandStatus::Ok
                                           : DotCommandStatus::Error,
+                1};
+    }
+
+    if (cmd == ".eqp") {
+        if (tokens.size() == 1) {
+            out_ << eqp_mode_name(eqp_mode_) << '\n';
+            out_.flush();
+            return {
+                out_.good() ? DotCommandStatus::Ok : DotCommandStatus::Error,
+                1};
+        }
+        if (tokens.size() > 2) {
+            err_ << "Error: usage: .eqp [off|on|full|stats]\n";
+            return {DotCommandStatus::Error, 1};
+        }
+        auto parsed_eqp = parse_eqp_mode(tokens[1]);
+        if (!parsed_eqp) {
+            err_ << "Error: invalid .eqp value '" << tokens[1]
+                 << "' (expected off, on, full, or stats)\n";
+            return {DotCommandStatus::Error, 1};
+        }
+        eqp_mode_ = *parsed_eqp;
+        return {DotCommandStatus::Ok, 0};
+    }
+
+    if (cmd == ".explain") {
+        if (tokens.size() == 1) {
+            out_ << explain_format_name(explain_format_) << '\n';
+            out_.flush();
+            return {
+                out_.good() ? DotCommandStatus::Ok : DotCommandStatus::Error,
+                1};
+        }
+        if (tokens.size() > 2) {
+            err_ << "Error: usage: .explain [auto|on|off]\n";
+            return {DotCommandStatus::Error, 1};
+        }
+        auto parsed_fmt = parse_explain_format(tokens[1]);
+        if (!parsed_fmt) {
+            err_ << "Error: invalid .explain value '" << tokens[1]
+                 << "' (expected auto, on, or off)\n";
+            return {DotCommandStatus::Error, 1};
+        }
+        explain_format_ = *parsed_fmt;
+        return {DotCommandStatus::Ok, 0};
+    }
+
+    if (cmd == ".output") {
+        if (tokens.size() > 2) {
+            err_ << "Error: usage: .output [file|stdout]\n";
+            return {DotCommandStatus::Error, 1};
+        }
+        std::optional<std::string_view> target;
+        if (tokens.size() == 2) {
+            target = tokens[1];
+        }
+        return {run_output_command(target, false) ? DotCommandStatus::Ok
+                                                  : DotCommandStatus::Error,
+                1};
+    }
+
+    if (cmd == ".once") {
+        if (tokens.size() != 2) {
+            err_ << "Error: usage: .once <file>\n";
+            return {DotCommandStatus::Error, 1};
+        }
+        return {run_output_command(tokens[1], true) ? DotCommandStatus::Ok
+                                                    : DotCommandStatus::Error,
+                1};
+    }
+
+    if (cmd == ".backup") {
+        if (tokens.size() != 2) {
+            err_ << "Error: usage: .backup <file>\n";
+            return {DotCommandStatus::Error, 1};
+        }
+        return {run_backup_command(tokens[1], false) ? DotCommandStatus::Ok
+                                                     : DotCommandStatus::Error,
+                1};
+    }
+
+    if (cmd == ".restore") {
+        if (tokens.size() != 2) {
+            err_ << "Error: usage: .restore <file>\n";
+            return {DotCommandStatus::Error, 1};
+        }
+        return {run_backup_command(tokens[1], true) ? DotCommandStatus::Ok
+                                                    : DotCommandStatus::Error,
                 1};
     }
 

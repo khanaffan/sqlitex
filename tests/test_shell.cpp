@@ -14,7 +14,9 @@
 #include <string>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/ioctl.h>
@@ -27,6 +29,14 @@
 namespace {
 
 using namespace sqlitex::shell;
+
+std::string current_pid_str() {
+#ifdef _WIN32
+    return std::to_string(_getpid());
+#else
+    return std::to_string(static_cast<long>(::getpid()));
+#endif
+}
 
 struct ProcessResult {
     int exit_code = -1;
@@ -73,8 +83,8 @@ ProcessResult run_shell(const std::vector<std::string>& args,
                         std::string_view stdin_data = {}) {
     auto const tmp_dir = std::filesystem::temp_directory_path();
     static int counter = 0;
-    std::string const prefix =
-        "sqlitex_shell_test_" + std::to_string(++counter) + "_";
+    std::string const prefix = "sqlitex_shell_test_" + current_pid_str() + "_" +
+                               std::to_string(++counter) + "_";
     auto const in_path = tmp_dir / (prefix + "in.txt");
     auto const out_path = tmp_dir / (prefix + "out.txt");
     auto const err_path = tmp_dir / (prefix + "err.txt");
@@ -1018,6 +1028,204 @@ TEST(ShellEngineTest, BcvCommandsBehavior) {
     EXPECT_EQ(init_res.status, DotCommandStatus::Error);
     EXPECT_NE(err.str().find("-DSQLITEX_BCVFS=ON"), std::string::npos);
 #endif
+}
+
+TEST(ShellCliTest, Phase3EqpOption) {
+    auto ok1 = parse_cli_args(
+        std::vector<std::string>{"--eqp", "stats", "-c", "SELECT 1"});
+    ASSERT_TRUE(ok1.has_value()) << ok1.error();
+    EXPECT_EQ(ok1->eqp_mode, EqpMode::Stats);
+
+    auto ok2 = parse_cli_args(std::vector<std::string>{"--eqp=full"});
+    ASSERT_TRUE(ok2.has_value()) << ok2.error();
+    EXPECT_EQ(ok2->eqp_mode, EqpMode::Full);
+
+    EXPECT_FALSE(parse_cli_args(std::vector<std::string>{"--eqp", "bogus"}));
+    EXPECT_FALSE(parse_cli_args(std::vector<std::string>{"--eqp"}));
+}
+
+TEST(ShellFormatterTest, UnicodeDisplayWidthAndQueryPlanTree) {
+    EXPECT_EQ(utf8_display_width("hello"), 5u);
+    // "日本" = 2 wide chars => 4 columns
+    EXPECT_EQ(utf8_display_width("\xE6\x97\xA5\xE6\x9C\xAC"), 4u);
+    // "e\u0301" (e + combining acute accent) => 1 display column
+    EXPECT_EQ(utf8_display_width("e\xCC\x81"), 1u);
+
+    // Table alignment with CJK wide chars
+    sqlitex::Database db(":memory:");
+    auto stmt = db.prepare("SELECT '\xE6\x97\xA5\xE6\x9C\xAC' AS k, 1 AS v");
+    std::ostringstream out;
+    ASSERT_TRUE(write_result_set(stmt, OutputMode::Table, out));
+    // Header "k" (width 1) must be padded to 4 spaces to align with "日本"
+    EXPECT_NE(out.str().find("k    | v\n"), std::string::npos) << out.str();
+    EXPECT_NE(out.str().find("-----+--\n"), std::string::npos) << out.str();
+
+    // Query plan tree with nested child + scanstatus annotation
+    std::vector<QueryPlanRow> plan = {
+        {2, 0, "SCAN items"},
+        {5, 2, "SEARCH tags USING INDEX idx_tags (item_id=?)"},
+    };
+    sqlitex::ScanStatusEntry st;
+    st.select_id = 2;
+    st.nloop = 1;
+    st.nvisit = 42;
+    st.est = 40.0;
+    std::ostringstream pout;
+    ASSERT_TRUE(write_query_plan_tree(plan, pout, std::span{&st, 1}));
+    EXPECT_NE(pout.str().find("QUERY PLAN\n"), std::string::npos);
+    EXPECT_NE(pout.str().find("`--SCAN items [loops=1, rows=42, est=40.0]\n"),
+              std::string::npos)
+        << pout.str();
+    EXPECT_NE(
+        pout.str().find("   `--SEARCH tags USING INDEX idx_tags (item_id=?)\n"),
+        std::string::npos)
+        << pout.str();
+}
+
+TEST(ShellEngineTest, ExecutionPlanEqpExplainAndPlanAnalyze) {
+    sqlitex::Database db(":memory:");
+    db.execute(
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, score INT);"
+        "CREATE INDEX idx_items_name ON items(name);"
+        "INSERT INTO items VALUES (1, 'alpha', 10), (2, 'beta', 20), "
+        "(3, 'gamma', 30);");
+
+    std::ostringstream out;
+    std::ostringstream err;
+    ShellEngine engine(db, OutputMode::Json, out, err);
+
+    // .plan <SQL> shows QUERY PLAN without mutating data
+    auto p1 = engine.execute_dot_command(
+        ".plan DELETE FROM items WHERE name = 'alpha'");
+    EXPECT_EQ(p1.status, DotCommandStatus::Ok) << err.str();
+    EXPECT_NE(out.str().find("QUERY PLAN\n"), std::string::npos);
+    EXPECT_NE(out.str().find("idx_items_name"), std::string::npos) << out.str();
+    EXPECT_EQ(db.query_value<int64_t>("SELECT COUNT(*) FROM items"), 3);
+    out.str("");
+
+    // .plan --analyze <SQL> executes and prints scanstatus + Stats summary
+    auto p2 = engine.execute_dot_command(
+        ".plan --analyze SELECT id FROM items WHERE name = 'beta'");
+    EXPECT_EQ(p2.status, DotCommandStatus::Ok) << err.str();
+    EXPECT_NE(out.str().find("QUERY PLAN\n"), std::string::npos);
+    EXPECT_NE(out.str().find("loops="), std::string::npos) << out.str();
+    EXPECT_NE(out.str().find("Stats: rows=1,"), std::string::npos) << out.str();
+    out.str("");
+
+    // EXPLAIN QUERY PLAN uses tree formatting in auto mode, raw rows when off
+    ASSERT_TRUE(engine.execute_sql(
+        "EXPLAIN QUERY PLAN SELECT * FROM items WHERE name = 'gamma';"));
+    EXPECT_NE(out.str().find("QUERY PLAN\n`--"), std::string::npos)
+        << out.str();
+    out.str("");
+
+    EXPECT_EQ(engine.execute_dot_command(".explain off").status,
+              DotCommandStatus::Ok);
+    ASSERT_TRUE(engine.execute_sql(
+        "EXPLAIN QUERY PLAN SELECT * FROM items WHERE name = 'gamma';"));
+    EXPECT_NE(out.str().find("\"columns\":[\"id\",\"parent\","),
+              std::string::npos)
+        << out.str();
+    out.str("");
+    EXPECT_EQ(engine.execute_dot_command(".explain auto").status,
+              DotCommandStatus::Ok);
+
+    // .eqp on prints plan before query results
+    EXPECT_EQ(engine.execute_dot_command(".eqp on").status,
+              DotCommandStatus::Ok);
+    ASSERT_TRUE(
+        engine.execute_sql("SELECT id FROM items WHERE name = 'alpha';"));
+    EXPECT_NE(out.str().find("QUERY PLAN\n"), std::string::npos) << out.str();
+    EXPECT_NE(out.str().find("\"rows\":[[1]]"), std::string::npos) << out.str();
+    out.str("");
+
+    // .eqp stats keeps stdout clean JSON and writes plan+stats to stderr
+    EXPECT_EQ(engine.execute_dot_command(".eqp stats").status,
+              DotCommandStatus::Ok);
+    ASSERT_TRUE(
+        engine.execute_sql("SELECT id FROM items WHERE name = 'beta';"));
+    EXPECT_EQ(out.str(), "{\"columns\":[\"id\"],\"rows\":[[2]]}\n");
+    EXPECT_NE(err.str().find("QUERY PLAN\n"), std::string::npos) << err.str();
+    EXPECT_NE(err.str().find("Stats:"), std::string::npos) << err.str();
+    out.str("");
+    err.str("");
+
+    // Completion for Phase 3 dot-commands and .eqp subcommands
+    auto eqp_cands = engine.complete_input(".eqp st", 7);
+    ASSERT_EQ(eqp_cands.size(), 1u);
+    EXPECT_EQ(eqp_cands[0], "stats");
+
+    auto plan_cands = engine.complete_input(".pl", 3);
+    ASSERT_EQ(plan_cands.size(), 1u);
+    EXPECT_EQ(plan_cands[0], ".plan");
+}
+
+TEST(ShellEngineTest, OutputRedirectionOnceAndBackupRestore) {
+    auto const tmp_dir = std::filesystem::temp_directory_path() /
+                         ("sqlitex_p3_io_test_" + current_pid_str());
+    std::filesystem::create_directories(tmp_dir);
+    auto const out_path = tmp_dir / "out.json";
+    auto const once_path = tmp_dir / "once.json";
+    auto const backup_path = tmp_dir / "backup.db";
+
+    sqlitex::Database db(":memory:");
+    db.execute(
+        "CREATE TABLE kv(k TEXT PRIMARY KEY, v INT);"
+        "INSERT INTO kv VALUES ('a', 1), ('b', 2);");
+
+    std::ostringstream out;
+    std::ostringstream err;
+    ShellEngine engine(db, OutputMode::Json, out, err);
+
+    // .output <file> redirects until .output stdout
+    EXPECT_EQ(
+        engine.execute_dot_command(".output \"" + out_path.string() + "\"")
+            .status,
+        DotCommandStatus::Ok)
+        << err.str();
+    ASSERT_TRUE(engine.execute_sql("SELECT k, v FROM kv ORDER BY k;"));
+    EXPECT_TRUE(out.str().empty());
+    EXPECT_EQ(engine.execute_dot_command(".output stdout").status,
+              DotCommandStatus::Ok);
+    EXPECT_EQ(read_file_text(out_path),
+              "{\"columns\":[\"k\",\"v\"],\"rows\":[[\"a\",1],[\"b\",2]]}\n");
+
+    // .once <file> redirects only the next statement, then restores stdout
+    EXPECT_EQ(engine.execute_dot_command(".once \"" + once_path.string() + "\"")
+                  .status,
+              DotCommandStatus::Ok)
+        << err.str();
+    ASSERT_TRUE(engine.execute_sql("SELECT 10 AS x;"));
+    EXPECT_TRUE(out.str().empty());
+    EXPECT_EQ(read_file_text(once_path),
+              "{\"columns\":[\"x\"],\"rows\":[[10]]}\n");
+
+    ASSERT_TRUE(engine.execute_sql("SELECT 20 AS y;"));
+    EXPECT_EQ(out.str(), "{\"columns\":[\"y\"],\"rows\":[[20]]}\n");
+    out.str("");
+
+    // .backup + .restore round-trip into a separate in-memory database
+    EXPECT_EQ(
+        engine.execute_dot_command(".backup \"" + backup_path.string() + "\"")
+            .status,
+        DotCommandStatus::Ok)
+        << err.str();
+
+    sqlitex::Database fresh(":memory:");
+    std::ostringstream fout;
+    std::ostringstream ferr;
+    ShellEngine fengine(fresh, OutputMode::Json, fout, ferr);
+    EXPECT_EQ(
+        fengine.execute_dot_command(".restore \"" + backup_path.string() + "\"")
+            .status,
+        DotCommandStatus::Ok)
+        << ferr.str();
+    ASSERT_TRUE(fengine.execute_sql("SELECT k, v FROM kv ORDER BY k;"));
+    EXPECT_EQ(fout.str(),
+              "{\"columns\":[\"k\",\"v\"],\"rows\":[[\"a\",1],[\"b\",2]]}\n");
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
 }
 
 } // namespace

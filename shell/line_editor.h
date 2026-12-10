@@ -19,6 +19,7 @@ class LineBuffer {
         return cursor_;
     }
     [[nodiscard]] std::size_t cursor_codepoints() const noexcept;
+    [[nodiscard]] std::size_t cursor_display_width() const noexcept;
     [[nodiscard]] bool empty() const noexcept {
         return text_.empty();
     }

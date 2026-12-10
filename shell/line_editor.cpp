@@ -74,6 +74,10 @@ std::size_t LineBuffer::cursor_codepoints() const noexcept {
     return utf8_codepoint_count(std::string_view(text_.data(), cursor_));
 }
 
+std::size_t LineBuffer::cursor_display_width() const noexcept {
+    return utf8_display_width(std::string_view(text_.data(), cursor_));
+}
+
 void LineBuffer::set(std::string text) {
     text_ = std::move(text);
     cursor_ = text_.size();
@@ -668,7 +672,7 @@ void render_win_line(HANDLE out_handle, SHORT start_y, std::string_view prompt,
     write_console_utf8(out_handle, combined);
 
     std::size_t const cur_len =
-        utf8_codepoint_count(prompt) + utf8_codepoint_count(buf.text());
+        utf8_display_width(prompt) + utf8_display_width(buf.text());
     if (prev_display_len > cur_len) {
         std::string spaces(prev_display_len - cur_len, ' ');
         write_console_utf8(out_handle, spaces);
@@ -676,7 +680,7 @@ void render_win_line(HANDLE out_handle, SHORT start_y, std::string_view prompt,
     prev_display_len = cur_len;
 
     std::size_t const cursor_col =
-        utf8_codepoint_count(prompt) + buf.cursor_codepoints();
+        utf8_display_width(prompt) + buf.cursor_display_width();
     SHORT const width = csbi.dwSize.X > 0 ? csbi.dwSize.X : 80;
     COORD target{
         static_cast<SHORT>(cursor_col % static_cast<std::size_t>(width)),
@@ -941,11 +945,11 @@ void render_posix_line(std::string_view prompt, const LineBuffer& buf,
     out.append(rendered);
     out.append("\x1b[K");
 
-    std::size_t const total_cp = utf8_codepoint_count(buf.text());
-    std::size_t const cur_cp = buf.cursor_codepoints();
-    if (total_cp > cur_cp) {
+    std::size_t const total_w = utf8_display_width(buf.text());
+    std::size_t const cur_w = buf.cursor_display_width();
+    if (total_w > cur_w) {
         out.append("\x1b[");
-        out.append(std::to_string(total_cp - cur_cp));
+        out.append(std::to_string(total_w - cur_w));
         out.push_back('D');
     }
     write_all(STDOUT_FILENO, out);

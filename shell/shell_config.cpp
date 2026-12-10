@@ -46,6 +46,64 @@ std::optional<OutputMode> parse_output_mode(std::string_view text) noexcept {
     return std::nullopt;
 }
 
+std::string_view eqp_mode_name(EqpMode mode) noexcept {
+    switch (mode) {
+    case EqpMode::Off:
+        return "off";
+    case EqpMode::On:
+        return "on";
+    case EqpMode::Full:
+        return "full";
+    case EqpMode::Stats:
+        return "stats";
+    }
+    return "off";
+}
+
+std::optional<EqpMode> parse_eqp_mode(std::string_view text) noexcept {
+    std::string const lower = to_lower_ascii(text);
+    if (lower == "off" || lower == "false" || lower == "0") {
+        return EqpMode::Off;
+    }
+    if (lower == "on" || lower == "true" || lower == "1") {
+        return EqpMode::On;
+    }
+    if (lower == "full") {
+        return EqpMode::Full;
+    }
+    if (lower == "stats" || lower == "analyze") {
+        return EqpMode::Stats;
+    }
+    return std::nullopt;
+}
+
+std::string_view explain_format_name(ExplainFormat fmt) noexcept {
+    switch (fmt) {
+    case ExplainFormat::Auto:
+        return "auto";
+    case ExplainFormat::On:
+        return "on";
+    case ExplainFormat::Off:
+        return "off";
+    }
+    return "auto";
+}
+
+std::optional<ExplainFormat> parse_explain_format(
+    std::string_view text) noexcept {
+    std::string const lower = to_lower_ascii(text);
+    if (lower == "auto") {
+        return ExplainFormat::Auto;
+    }
+    if (lower == "on" || lower == "true" || lower == "1") {
+        return ExplainFormat::On;
+    }
+    if (lower == "off" || lower == "false" || lower == "0") {
+        return ExplainFormat::Off;
+    }
+    return std::nullopt;
+}
+
 std::expected<CliOptions, std::string> parse_cli_args(
     std::span<const std::string> args) {
     CliOptions opts;
@@ -83,6 +141,34 @@ std::expected<CliOptions, std::string> parse_cli_args(
             }
             if (arg == "--timer") {
                 opts.show_timer = true;
+                continue;
+            }
+            if (arg == "--eqp") {
+                if (i + 1 >= args.size()) {
+                    return std::unexpected(
+                        "Missing value for --eqp (expected off, on, full, or "
+                        "stats)");
+                }
+                auto parsed = parse_eqp_mode(args[++i]);
+                if (!parsed) {
+                    return std::unexpected("Invalid value for --eqp '" +
+                                           args[i] +
+                                           "' (expected off, on, full, or "
+                                           "stats)");
+                }
+                opts.eqp_mode = *parsed;
+                continue;
+            }
+            if (arg.starts_with("--eqp=")) {
+                std::string_view const val = arg.substr(6);
+                auto parsed = parse_eqp_mode(val);
+                if (!parsed) {
+                    return std::unexpected("Invalid value for --eqp '" +
+                                           std::string(val) +
+                                           "' (expected off, on, full, or "
+                                           "stats)");
+                }
+                opts.eqp_mode = *parsed;
                 continue;
             }
             if (arg == "--history") {
@@ -199,6 +285,8 @@ std::string format_usage() {
         << "      --headers <on|off>  Show column headers in table/csv mode "
            "(default: on)\n"
         << "      --timer             Print query execution time to stderr\n"
+        << "      --eqp <mode>        Execution plan mode: off, on, full, "
+           "stats\n"
         << "      --readonly          Open database in read-only mode\n"
         << "      --no-color          Disable interactive ANSI syntax "
            "highlighting\n"

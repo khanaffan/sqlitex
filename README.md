@@ -256,6 +256,7 @@ sqlitex-shell app.db
 sqlitex-shell -c "SELECT 1 + 1 AS sum"
 sqlitex-shell --mode json -c "SELECT 1 AS a, 'hello' AS b"
 sqlitex-shell --readonly --mode csv --headers off app.db "SELECT * FROM users"
+sqlitex-shell --eqp stats app.db "SELECT * FROM users WHERE name = 'Alice'"
 sqlitex-shell --timer --no-color --no-history -c "SELECT count(*) FROM sqlite_master"
 
 # Piped / scripted execution (stops on first error, nonzero exit code)
@@ -263,15 +264,21 @@ sqlitex-shell --mode json app.db < query.sql
 ```
 
 - **CLI options**: `--mode table|csv|json`, `--headers on|off`, `--timer`,
-  `--readonly`, `-c/--command <SQL>`, `--history <path>`, `--no-history`,
-  `--no-color` (also honors `NO_COLOR` and `SQLITEX_HISTORY` environment
-  variables), `--version`, `--help`.
-- **Interactive UX**: native POSIX/Windows line editing, persistent history
+  `--eqp off|on|full|stats`, `--readonly`, `-c/--command <SQL>`,
+  `--history <path>`, `--no-history`, `--no-color` (also honors `NO_COLOR` and
+  `SQLITEX_HISTORY` environment variables), `--version`, `--help`.
+- **Interactive UX**: native POSIX/Windows line editing with Unicode display
+  width support (East-Asian wide & combining marks), persistent history
   (`~/.sqlitex_history` or `%USERPROFILE%\.sqlitex_history`), `Tab` completion
   (dot-commands, subcommands, SQL keywords, and live table/view/column names),
   ANSI syntax highlighting, and signal-safe `Ctrl-C` query cancellation.
 - **Dot-commands** (recognized at a fresh prompt or script line): `.help`,
   `.mode [table|csv|json]`, `.headers [on|off]`, `.timer [on|off]`,
+  `.eqp [off|on|full|stats]` (automatic `QUERY PLAN` tree / VDBE bytecode /
+  `scanstatus` runtime stats), `.explain [auto|on|off]`,
+  `.plan [--analyze] <SQL>` (indented `QUERY PLAN` tree, with `--analyze`
+  runtime loop/row/cycle counters and VM status summary),
+  `.output [file|stdout]`, `.once <file>`, `.backup <file>`, `.restore <file>`,
   `.open [--readonly] [--vfs <name>] [path]`, `.read <file>`,
   `.databases`, `.tables [pattern]`, `.indexes [table]`, `.schema [pattern]`,
   `.dump [table]`, `.import <file> <table>`, `.bcv <subcommand>` (CloudSQLite

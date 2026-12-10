@@ -5,6 +5,10 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <iomanip>
+#include <map>
+#include <sstream>
+#include <unordered_map>
 #include <vector>
 
 namespace sqlitex::shell {
@@ -72,7 +76,7 @@ void write_table_row(std::ostream& out, const std::vector<std::string>& cells,
             out << " | ";
         }
         out << cells[i];
-        std::size_t const len = utf8_codepoint_count(cells[i]);
+        std::size_t const len = utf8_display_width(cells[i]);
         if (i + 1 < cells.size() && len < widths[i]) {
             for (std::size_t pad = 0; pad < widths[i] - len; ++pad) {
                 out.put(' ');
@@ -106,8 +110,7 @@ bool write_table_result(sqlitex::Statement& stmt, std::ostream& out,
 
     for (int i = 0; i < cols; ++i) {
         headers.push_back(escape_table_cell(stmt.column_name(i)));
-        widths.push_back(show_headers ? utf8_codepoint_count(headers.back())
-                                      : 0);
+        widths.push_back(show_headers ? utf8_display_width(headers.back()) : 0);
     }
 
     std::size_t const cap = std::max<std::size_t>(sample_rows, 1);
@@ -145,7 +148,7 @@ bool write_table_result(sqlitex::Statement& stmt, std::ostream& out,
             for (int i = 0; i < cols; ++i) {
                 std::size_t const idx = static_cast<std::size_t>(i);
                 widths[idx] =
-                    std::max(widths[idx], utf8_codepoint_count(row[idx]));
+                    std::max(widths[idx], utf8_display_width(row[idx]));
             }
             buffered.push_back(std::move(row));
             if (buffered.size() >= cap) {
@@ -571,6 +574,153 @@ bool read_csv_row(std::istream& in, std::vector<std::string>& row,
         field.push_back(c);
         at_field_start = false;
     }
+}
+
+std::size_t codepoint_display_width(char32_t cp) noexcept {
+    // Control characters
+    if (cp == 0 || cp < 0x20 || (cp >= 0x7F && cp < 0xA0)) {
+        return 0;
+    }
+    // Zero-width / combining marks (common Unicode Mn/Me/Cf blocks)
+    if ((cp >= 0x0300 && cp <= 0x036F) || // Combining Diacritical Marks
+        (cp >= 0x1AB0 && cp <= 0x1AFF) || // Combining Diacritical Extended
+        (cp >= 0x1DC0 && cp <= 0x1DFF) || // Combining Diacritical Supplement
+        (cp >= 0x200B && cp <= 0x200F) || // ZWSP, ZWNJ, ZWJ, LRM, RLM
+        (cp >= 0x202A && cp <= 0x202E) || // Bidi formatting
+        (cp >= 0x2060 && cp <= 0x206F) || // Word Joiner, invisible ops
+        (cp >= 0x20D0 && cp <= 0x20FF) || // Combining Marks for Symbols
+        (cp >= 0xFE00 && cp <= 0xFE0F) || // Variation Selectors
+        (cp >= 0xFE20 && cp <= 0xFE2F) || // Combining Half Marks
+        cp == 0xFEFF ||                   // BOM / ZWNBSP
+        (cp >= 0xE0100 && cp <= 0xE01EF)) {
+        return 0;
+    }
+    // East Asian Wide / Fullwidth / Emoji
+    if (cp >= 0x1100 &&
+        (cp <= 0x115F || // Hangul Jamo init
+         cp == 0x2329 || cp == 0x232A ||
+         (cp >= 0x2E80 && cp <= 0xA4CF && cp != 0x303F) || // CJK..Yi
+         (cp >= 0xAC00 && cp <= 0xD7A3) ||                 // Hangul Syllables
+         (cp >= 0xF900 && cp <= 0xFAFF) ||   // CJK Compatibility Ideographs
+         (cp >= 0xFE10 && cp <= 0xFE19) ||   // Vertical forms
+         (cp >= 0xFE30 && cp <= 0xFE6F) ||   // CJK Compatibility Forms
+         (cp >= 0xFF00 && cp <= 0xFF60) ||   // Fullwidth Forms
+         (cp >= 0xFFE0 && cp <= 0xFFE6) ||   // Fullwidth Symbols
+         (cp >= 0x1F300 && cp <= 0x1FAFF) || // Emoji & Pictographs
+         (cp >= 0x20000 && cp <= 0x3FFFD))) {
+        return 2;
+    }
+    return 1;
+}
+
+std::size_t utf8_display_width(std::string_view text) noexcept {
+    std::size_t width = 0;
+    std::size_t i = 0;
+    std::size_t const n = text.size();
+    while (i < n) {
+        auto const b0 = static_cast<unsigned char>(text[i]);
+        char32_t cp = 0xFFFD;
+        if (b0 < 0x80u) {
+            cp = b0;
+            ++i;
+        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < n) {
+            auto const b1 = static_cast<unsigned char>(text[i + 1]);
+            cp = (static_cast<char32_t>(b0 & 0x1Fu) << 6u) |
+                 static_cast<char32_t>(b1 & 0x3Fu);
+            i += 2;
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < n) {
+            auto const b1 = static_cast<unsigned char>(text[i + 1]);
+            auto const b2 = static_cast<unsigned char>(text[i + 2]);
+            cp = (static_cast<char32_t>(b0 & 0x0Fu) << 12u) |
+                 (static_cast<char32_t>(b1 & 0x3Fu) << 6u) |
+                 static_cast<char32_t>(b2 & 0x3Fu);
+            i += 3;
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < n) {
+            auto const b1 = static_cast<unsigned char>(text[i + 1]);
+            auto const b2 = static_cast<unsigned char>(text[i + 2]);
+            auto const b3 = static_cast<unsigned char>(text[i + 3]);
+            cp = (static_cast<char32_t>(b0 & 0x07u) << 18u) |
+                 (static_cast<char32_t>(b1 & 0x3Fu) << 12u) |
+                 (static_cast<char32_t>(b2 & 0x3Fu) << 6u) |
+                 static_cast<char32_t>(b3 & 0x3Fu);
+            i += 4;
+        } else {
+            ++i;
+        }
+        width += codepoint_display_width(cp);
+    }
+    return width;
+}
+
+bool write_query_plan_tree(
+    std::span<const QueryPlanRow> rows, std::ostream& out,
+    std::span<const sqlitex::ScanStatusEntry> scan_stats) {
+    out << "QUERY PLAN\n";
+    if (rows.empty()) {
+        return out.good();
+    }
+
+    // Index runtime scanstatus entries by select_id (keep first/aggregate).
+    std::unordered_map<int, const sqlitex::ScanStatusEntry*> stats_by_id;
+    for (const auto& entry : scan_stats) {
+        if (entry.select_id != 0 && !stats_by_id.contains(entry.select_id)) {
+            stats_by_id.emplace(entry.select_id, &entry);
+        }
+    }
+
+    // Build parent -> child index lists preserving original row order.
+    std::map<int, std::vector<std::size_t>> children;
+    std::unordered_map<int, bool> known_ids;
+    for (const auto& r : rows) {
+        known_ids.emplace(r.id, true);
+    }
+    std::vector<std::size_t> roots;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i].parent == 0 || !known_ids.contains(rows[i].parent)) {
+            roots.push_back(i);
+        } else {
+            children[rows[i].parent].push_back(i);
+        }
+    }
+
+    auto format_stats = [&](int id) -> std::string {
+        auto it = stats_by_id.find(id);
+        if (it == stats_by_id.end()) {
+            return {};
+        }
+        const auto& s = *it->second;
+        std::ostringstream oss;
+        oss << " [loops=" << s.nloop << ", rows=" << s.nvisit
+            << ", est=" << std::fixed << std::setprecision(1) << s.est;
+        if (s.ncycle > 0) {
+            oss << ", cycles=" << s.ncycle;
+        }
+        oss << "]";
+        return oss.str();
+    };
+
+    std::vector<bool> visited(rows.size(), false);
+    auto render = [&](auto& self, const std::vector<std::size_t>& list,
+                      const std::string& prefix) -> void {
+        for (std::size_t k = 0; k < list.size(); ++k) {
+            std::size_t const idx = list[k];
+            if (visited[idx]) {
+                continue;
+            }
+            visited[idx] = true;
+            bool const is_last = (k + 1 == list.size());
+            out << prefix << (is_last ? "`--" : "|--")
+                << escape_table_cell(rows[idx].detail)
+                << format_stats(rows[idx].id) << '\n';
+            auto it = children.find(rows[idx].id);
+            if (it != children.end()) {
+                self(self, it->second, prefix + (is_last ? "   " : "|  "));
+            }
+        }
+    };
+
+    render(render, roots, "");
+    return out.good();
 }
 
 bool write_result_set(sqlitex::Statement& stmt, OutputMode mode,

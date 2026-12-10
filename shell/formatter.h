@@ -22,6 +22,25 @@ inline constexpr std::size_t kDefaultTableSampleRows = 100;
 /// Count UTF-8 codepoints in a valid (or sanitized) UTF-8 string.
 [[nodiscard]] std::size_t utf8_codepoint_count(std::string_view text) noexcept;
 
+/// Terminal display width of a single Unicode codepoint (0 for combining /
+/// zero-width marks, 2 for East-Asian Wide / Fullwidth / Emoji, 1 otherwise).
+[[nodiscard]] std::size_t codepoint_display_width(char32_t cp) noexcept;
+
+/// Terminal display width of a UTF-8 string (sum of codepoint display widths).
+[[nodiscard]] std::size_t utf8_display_width(std::string_view text) noexcept;
+
+struct QueryPlanRow {
+    int id = 0;
+    int parent = 0;
+    std::string detail;
+};
+
+/// Render an indented ASCII `QUERY PLAN` tree from `EXPLAIN QUERY PLAN` rows,
+/// optionally annotated with `Statement::scanstatus(Complex)` runtime metrics.
+[[nodiscard]] bool write_query_plan_tree(
+    std::span<const QueryPlanRow> rows, std::ostream& out,
+    std::span<const sqlitex::ScanStatusEntry> scan_stats = {});
+
 /// Escape control characters (including ESC/ANSI sequences, CR, LF, TAB) for
 /// safe table display.
 [[nodiscard]] std::string escape_table_cell(std::string_view text);

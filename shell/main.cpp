@@ -21,8 +21,10 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <shellapi.h>
+// clang-format off
 #include <windows.h>
+#include <shellapi.h>
+// clang-format on
 #endif
 
 namespace {
@@ -256,7 +258,8 @@ int main(int argc, char* argv[]) {
     }
 
     sqlitex::shell::ShellEngine engine(db, opts.mode, std::cout, std::cerr,
-                                       opts.show_headers, opts.show_timer);
+                                       opts.show_headers, opts.show_timer,
+                                       opts.eqp_mode);
 
     if (!opts.commands.empty()) {
         for (const auto& cmd : opts.commands) {

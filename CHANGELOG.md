@@ -11,18 +11,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added standalone cross-platform C++23 CLI shell (`sqlitex-shell`, gated by
   `SQLITEX_BUILD_SHELL`, defaulting to `PROJECT_IS_TOP_LEVEL`) with:
-  - Interactive native POSIX/Windows line editing, persistent history
+  - Interactive native POSIX/Windows line editing with Unicode display width
+    (East-Asian wide & combining marks), persistent history
     (`--history`/`--no-history`/`SQLITEX_HISTORY`), `Tab` completion
     (dot-commands, SQL keywords, live table/column names), ANSI syntax
     highlighting (`--no-color`/`NO_COLOR`), and signal-safe `Ctrl-C` query
     cancellation.
   - Piped/script execution, `-c/--command`, `--mode table|csv|json`,
-    `--headers on|off`, `--timer`, and `--readonly`.
-  - Extended dot-commands: `.help`, `.mode`, `.headers`, `.timer`, `.open`,
-    `.read`, `.databases`, `.tables`, `.indexes`, `.schema`, `.dump`, `.import`,
-    `.quit`/`.exit`, and CloudSQLite `.bcv` commands (`init`, `attach`,
-    `detach`, `poll`, `upload`, `revert`, `prefetch`, `open`, `vtab`, `status`)
-    when `SQLITEX_BCVFS=ON`.
+    `--headers on|off`, `--timer`, `--eqp off|on|full|stats`, and `--readonly`.
+  - Execution plan & diagnostics: `.eqp [off|on|full|stats]`,
+    `.explain [auto|on|off]`, and `.plan [--analyze] <SQL>` (ASCII `QUERY PLAN`
+    tree annotated with `Statement::scanstatus(Complex)` loop/row/cycle counters
+    and VM status summary).
+  - Extended dot-commands: `.help`, `.mode`, `.headers`, `.timer`,
+    `.output [file|stdout]`, `.once <file>`, `.backup <file>`,
+    `.restore <file>`, `.open`, `.read`, `.databases`, `.tables`, `.indexes`,
+    `.schema`, `.dump`, `.import`, `.quit`/`.exit`, and CloudSQLite `.bcv`
+    commands (`init`, `attach`, `detach`, `poll`, `upload`, `revert`,
+    `prefetch`, `open`, `vtab`, `status`) when `SQLITEX_BCVFS=ON`.
 
 ### Changed
 

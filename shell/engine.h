@@ -6,6 +6,7 @@
 #include <sqlitex/database.h>
 
 #include <cstddef>
+#include <fstream>
 #include <istream>
 #include <memory>
 #include <optional>
@@ -36,7 +37,7 @@ class ShellEngine {
     public:
     ShellEngine(sqlitex::Database& db, OutputMode mode, std::ostream& out,
                 std::ostream& err, bool show_headers = true,
-                bool show_timer = false);
+                bool show_timer = false, EqpMode eqp_mode = EqpMode::Off);
     ~ShellEngine();
 
     ShellEngine(const ShellEngine&) = delete;
@@ -63,6 +64,20 @@ class ShellEngine {
         show_timer_ = show;
     }
 
+    [[nodiscard]] EqpMode eqp_mode() const noexcept {
+        return eqp_mode_;
+    }
+    void set_eqp_mode(EqpMode mode) noexcept {
+        eqp_mode_ = mode;
+    }
+
+    [[nodiscard]] ExplainFormat explain_format() const noexcept {
+        return explain_format_;
+    }
+    void set_explain_format(ExplainFormat fmt) noexcept {
+        explain_format_ = fmt;
+    }
+
     /// Execute one or more SQL statements. Returns false on first error or
     /// write failure.
     [[nodiscard]] bool execute_sql(std::string_view sql);
@@ -85,6 +100,9 @@ class ShellEngine {
     private:
     void attach_progress_handler();
     DotCommandResult run_stream_internal(std::istream& in);
+    std::ostream& active_out() noexcept;
+    void reset_output_file() noexcept;
+    void finish_once_output() noexcept;
 
     bool run_tables_command(std::optional<std::string_view> pattern);
     bool run_schema_command(std::optional<std::string_view> pattern);
@@ -96,6 +114,9 @@ class ShellEngine {
     bool run_open_command(std::span<const std::string> args);
     DotCommandResult run_read_command(std::string_view file_path);
     bool run_bcv_command(std::span<const std::string> args);
+    bool run_plan_command(std::string_view rest);
+    bool run_output_command(std::optional<std::string_view> path, bool once);
+    bool run_backup_command(std::string_view file_path, bool restore);
 
     sqlitex::Database& db_;
     OutputMode mode_;
@@ -103,7 +124,12 @@ class ShellEngine {
     std::ostream& err_;
     bool show_headers_ = true;
     bool show_timer_ = false;
+    EqpMode eqp_mode_ = EqpMode::Off;
+    ExplainFormat explain_format_ = ExplainFormat::Auto;
     std::size_t read_depth_ = 0;
+
+    std::unique_ptr<std::ofstream> output_file_;
+    bool output_once_ = false;
 
     std::unique_ptr<sqlitex::Bcvfs> bcvfs_;
     std::string bcvfs_cache_dir_;
