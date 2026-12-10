@@ -243,7 +243,9 @@ when Azurite is unavailable; the offline end-to-end CloudSQLite suite
 
 `sqlitex` ships a standalone cross-platform C++23 CLI shell (`sqlitex-shell`)
 with zero external dependencies, built and installed by default for top-level
-builds (`SQLITEX_BUILD_SHELL=ON`).
+builds (`SQLITEX_BUILD_SHELL=ON`). See [`shell/README.md`](shell/README.md) for
+full documentation, dot-command reference, execution plan examples, and output
+format details.
 
 ```bash
 # Interactive session (persistent history, Tab completion, ANSI syntax highlighting)
