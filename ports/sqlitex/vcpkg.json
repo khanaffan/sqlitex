@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
   "name": "sqlitex",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Modern C++23 wrapper for SQLite3 with sessions, virtual tables, FTS5, R-Tree, statement cache, and Cloud Backed SQLite (bcVFS)",
   "homepage": "https://github.com/khanaffan/sqlitex",
   "license": "MIT",
