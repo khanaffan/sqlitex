@@ -151,6 +151,14 @@ jobs:
           else
             ./consumer-build/consumer
           fi
+          if [ -x "${INSTALL_PREFIX}/bin/sqlitex-shell.exe" ]; then
+            SHELL_BIN="${INSTALL_PREFIX}/bin/sqlitex-shell.exe"
+          else
+            SHELL_BIN="${INSTALL_PREFIX}/bin/sqlitex-shell"
+          fi
+          "${SHELL_BIN}" --version
+          OUT=$("${SHELL_BIN}" --mode json -c "SELECT 1 AS ok")
+          test "${OUT}" = '{"columns":["ok"],"rows":[[1]]}'
 
   # ============================================================================
   # Sanitizers (ASan + UBSan) on Linux via CMakePresets.json, with bcVFS
@@ -185,6 +193,7 @@ jobs:
           ./build/asan/examples/session_tracking
           ./build/asan/examples/changeset_apply
           ./build/asan/examples/changegroup_merge
+          ./build/asan/shell/sqlitex-shell --mode json -c "SELECT 1 AS ok"
 
   # ============================================================================
   # bcVFS build: SQLITEX_BCVFS=ON with the bcVFS integration tests run against

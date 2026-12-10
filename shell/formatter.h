@@ -1,0 +1,48 @@
+#pragma once
+
+#include "shell_config.h"
+
+#include <sqlitex/statement.h>
+
+#include <cstddef>
+#include <ostream>
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace sqlitex::shell {
+
+inline constexpr std::size_t kDefaultTableSampleRows = 100;
+
+/// Replace invalid UTF-8 byte sequences with U+FFFD (EF BF BD).
+[[nodiscard]] std::string sanitize_utf8(std::string_view input);
+
+/// Count UTF-8 codepoints in a valid (or sanitized) UTF-8 string.
+[[nodiscard]] std::size_t utf8_codepoint_count(std::string_view text) noexcept;
+
+/// Escape control characters (including ESC/ANSI sequences, CR, LF, TAB) for
+/// safe table display.
+[[nodiscard]] std::string escape_table_cell(std::string_view text);
+
+/// Format bytes as uppercase hex (e.g. "DEADBEEF").
+[[nodiscard]] std::string format_blob_hex_raw(std::span<const std::byte> bytes);
+
+/// Format bytes as SQLite hex literal (e.g. "X'DEADBEEF'").
+[[nodiscard]] std::string format_blob_hex_literal(
+    std::span<const std::byte> bytes);
+
+/// Write an RFC 4180 CSV field.
+void write_csv_field(std::ostream& out, std::string_view field);
+
+/// Write an RFC 8259 JSON string (including surrounding quotes) with UTF-8
+/// sanitization.
+void write_json_string(std::ostream& out, std::string_view text);
+
+/// Execute/step a prepared statement to completion and write its result set (if
+/// any). Returns false if writing to `out` fails; throws sqlitex::Error on
+/// SQLite step failure.
+[[nodiscard]] bool write_result_set(
+    sqlitex::Statement& stmt, OutputMode mode, std::ostream& out,
+    std::size_t table_sample_rows = kDefaultTableSampleRows);
+
+} // namespace sqlitex::shell

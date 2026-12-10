@@ -166,6 +166,7 @@ cmake --build build --config Release
 | `SQLITEX_BCVFS` | `ON` | Enable CloudSQLite / bcVFS wrappers (`SQLITEX_HAS_BCVFS`) |
 | `SQLITEX_BCVFS_SOURCE_DIR` | *(bundled)* | Override path to CloudSQLite C sources (default: `third_party/bcvfs/`) |
 | `SQLITEX_BUILD_DAEMON` | `PROJECT_IS_TOP_LEVEL` | Build the `blockcachevfsd` daemon executable (requires `SQLITEX_BCVFS=ON`) |
+| `SQLITEX_BUILD_SHELL` | `PROJECT_IS_TOP_LEVEL` | Build and install the standalone `sqlitex-shell` CLI executable |
 | `SQLITEX_BUILD_TESTS` | `PROJECT_IS_TOP_LEVEL` | Build Google Test suite (fetches Google Test v1.15.2 via `FetchContent`) |
 | `SQLITEX_BUILD_EXAMPLES` | `PROJECT_IS_TOP_LEVEL` | Build example programs |
 | `SQLITEX_INSTALL` | `PROJECT_IS_TOP_LEVEL` | Generate install rules and `sqlitexConfig.cmake` package files |
@@ -237,6 +238,43 @@ Note: CloudSQLite live integration tests (`BcvfsIntegrationTest.*`) auto-skip
 when Azurite is unavailable; the offline end-to-end CloudSQLite suite
 (`CloudSqliteOfflineTest.*`) runs without external services using a custom
 `BcvContainer` module over loopback HTTP.
+
+## CLI Shell (`sqlitex-shell`)
+
+`sqlitex` ships a standalone cross-platform C++23 CLI shell (`sqlitex-shell`)
+with zero external dependencies, built and installed by default for top-level
+builds (`SQLITEX_BUILD_SHELL=ON`).
+
+```bash
+# Interactive in-memory session (native line editing + in-session history)
+sqlitex-shell
+
+# Open or create a file database
+sqlitex-shell app.db
+
+# One-liners against :memory: or a file database
+sqlitex-shell -c "SELECT 1 + 1 AS sum"
+sqlitex-shell --mode json -c "SELECT 1 AS a, 'hello' AS b"
+sqlitex-shell --readonly --mode csv app.db "SELECT * FROM users"
+
+# Piped / scripted execution (stops on first error, nonzero exit code)
+sqlitex-shell --mode json app.db < query.sql
+```
+
+- **Dot-commands** (recognized at a fresh prompt or script line): `.help`,
+  `.mode [table|csv|json]`, `.tables [pattern]`, `.schema [pattern]`, and
+  `.quit [code]` / `.exit [code]`.
+- **Output formats**:
+  - `table` (default): aligned columns using bounded lookahead (100 rows),
+    escaping control characters/ANSI escapes, `NULL` for nulls, `X'...'` for blobs.
+  - `csv`: RFC 4180 quoting with a header row per result set, empty fields for
+    `NULL`, `X'...'` for blobs.
+  - `json`: streamed JSON Lines (`{"columns":[...],"rows":[...]}` per result
+    set), `null` for `NULL` and non-finite floats, uppercase hex strings for
+    blobs, U+FFFD replacement for invalid UTF-8.
+- **Phase 1 limitations**: local databases only (no CloudSQLite commands),
+  in-session-only history (no history file), UTF-8 codepoint cursor movement
+  (combining-mark/east-asian double-width alignment deferred to Phase 2).
 
 ## Project Structure
 

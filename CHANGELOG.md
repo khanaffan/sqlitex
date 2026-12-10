@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added standalone cross-platform C++23 CLI shell (`sqlitex-shell`, gated by
+  `SQLITEX_BUILD_SHELL`, defaulting to `PROJECT_IS_TOP_LEVEL`) with interactive
+  native POSIX/Windows line editing and in-session history, piped/script
+  execution, `-c/--command`, `--mode table|csv|json`, `--readonly`,
+  signal-safe `Ctrl-C` query cancellation, and `.help`/`.mode`/`.tables`/`.schema`/`.quit`
+  commands.
+
 ### Changed
 
 - Upgraded bundled SQLite amalgamation from 3.54.1 to **3.55.0** (`3055000`)

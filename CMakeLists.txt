@@ -16,6 +16,7 @@ include(CMakePackageConfigHelpers)
 option(SQLITEX_BCVFS "Build with bcvfs (Block Cache VFS) support" ON)
 option(SQLITEX_SESSION "Build with session/changeset support" ON)
 option(SQLITEX_BUILD_DAEMON "Build the blockcachevfsd daemon executable (requires SQLITEX_BCVFS)" ${PROJECT_IS_TOP_LEVEL})
+option(SQLITEX_BUILD_SHELL "Build the sqlitex-shell CLI executable" ${PROJECT_IS_TOP_LEVEL})
 option(SQLITEX_BUILD_EXAMPLES "Build example programs" ${PROJECT_IS_TOP_LEVEL})
 option(SQLITEX_BUILD_TESTS "Build tests (uses Google Test via FetchContent)" ${PROJECT_IS_TOP_LEVEL})
 option(SQLITEX_INSTALL "Generate install targets and CMake package config" ${PROJECT_IS_TOP_LEVEL})
@@ -47,6 +48,8 @@ if(PROJECT_IS_TOP_LEVEL)
             ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/include/sqlitex/*.h
             ${CMAKE_CURRENT_SOURCE_DIR}/include/sqlitex/detail/*.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/shell/*.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/shell/*.h
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/examples/*.cpp
         )
@@ -393,6 +396,13 @@ if(SQLITEX_BCVFS AND SQLITEX_BUILD_DAEMON)
     else()
         message(WARNING "blockcachevfsd.c not found. Daemon will not be built.")
     endif()
+endif()
+
+# ============================================================================
+# CLI Shell (sqlitex-shell)
+# ============================================================================
+if(SQLITEX_BUILD_SHELL)
+    add_subdirectory(shell)
 endif()
 
 # ============================================================================

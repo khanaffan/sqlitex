@@ -40,6 +40,12 @@ if(SQLITEX_BCVFS)
     )
 endif()
 
+if(SQLITEX_BUILD_SHELL)
+    list(APPEND TEST_SOURCES
+        test_shell.cpp
+    )
+endif()
+
 # Create the test executable
 add_executable(sqlitex_tests ${TEST_SOURCES})
 
@@ -49,6 +55,15 @@ target_link_libraries(sqlitex_tests
         GTest::gtest
         GTest::gtest_main
 )
+
+if(SQLITEX_BUILD_SHELL)
+    target_link_libraries(sqlitex_tests PRIVATE sqlitex_shell_lib)
+    target_compile_definitions(sqlitex_tests
+        PRIVATE
+            SQLITEX_SHELL_EXECUTABLE="$<TARGET_FILE:sqlitex-shell>"
+    )
+    add_dependencies(sqlitex_tests sqlitex-shell)
+endif()
 
 if(WIN32 AND SQLITEX_BCVFS)
     target_link_libraries(sqlitex_tests PRIVATE ws2_32)
