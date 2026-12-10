@@ -259,12 +259,14 @@ TEST(DatabaseAdvancedTest, ConfigLimitsStatusAndIntrospection) {
     EXPECT_EQ(db.db_config(DbConfig::EnableFKey, prev_fk ? 0 : 1), !prev_fk);
     EXPECT_EQ(db.db_config_get(DbConfig::EnableFKey), !prev_fk);
 
-    // FP digits (2-arg varargs config!)
-    int prev_fp = db.fp_digits();
-    int updated_fp = db.set_fp_digits(6);
-    EXPECT_EQ(updated_fp, 6);
-    EXPECT_EQ(db.fp_digits(), 6);
-    db.set_fp_digits(prev_fp > 0 ? prev_fp : 15);
+    // SQLITE_DBCONFIG_VDBE_TRACE is only active in SQLITE_DEBUG builds
+    if (compileoption_used("DEBUG")) {
+        bool prev_trace = db.db_config_get(DbConfig::VdbeTrace);
+        EXPECT_EQ(db.db_config(DbConfig::VdbeTrace, !prev_trace), !prev_trace);
+        EXPECT_EQ(db.db_config(DbConfig::VdbeTrace, prev_trace), prev_trace);
+    } else {
+        EXPECT_THROW((void)db.db_config_get(DbConfig::VdbeTrace), Error);
+    }
 
     // MainDbName (Database owns string storage!)
     db.set_main_db_name("primary_schema");
@@ -275,11 +277,28 @@ TEST(DatabaseAdvancedTest, ConfigLimitsStatusAndIntrospection) {
     db.set_main_db_name("main");
 
     // Limits
-    int prev_max_sql = db.limit(LimitCategory::SqlLength, -1);
+    int prev_max_sql = db.limit(LimitCategory::SqlLength);
     EXPECT_GT(prev_max_sql, 0);
-    int old_val = db.limit(LimitCategory::SqlLength, 50000);
+    int old_val = db.set_limit(LimitCategory::SqlLength, 50000);
     EXPECT_EQ(old_val, prev_max_sql);
-    EXPECT_EQ(db.limit(LimitCategory::SqlLength, prev_max_sql), 50000);
+    EXPECT_EQ(db.limit(LimitCategory::SqlLength), 50000);
+    EXPECT_EQ(db.set_limit(LimitCategory::SqlLength, prev_max_sql), 50000);
+    EXPECT_THROW((void)db.set_limit(LimitCategory::SqlLength, -1), RangeError);
+
+    // LimitCategory::Ctes (SQLITE_LIMIT_CTES, added in SQLite 3.55.0)
+    int prev_ctes = db.limit(LimitCategory::Ctes);
+    EXPECT_GT(prev_ctes, 0);
+    EXPECT_EQ(db.set_limit(LimitCategory::Ctes, 1), prev_ctes);
+    EXPECT_THROW(
+        (void)db.query("WITH a AS (SELECT 1), b AS (SELECT 2), c AS (SELECT 3) "
+                       "SELECT * FROM a, b, c;"),
+        Error);
+    EXPECT_EQ(db.set_limit(LimitCategory::Ctes, prev_ctes), 1);
+    EXPECT_EQ(
+        db.query_value<int64_t>(
+            "WITH a AS (SELECT 1 x), b AS (SELECT 2 y), c AS (SELECT 3 z) "
+            "SELECT x + y + z FROM a, b, c;"),
+        6);
 
     // Status
     auto st = db.db_status(DbStatusOp::CacheUsed);
@@ -462,9 +481,29 @@ TEST(DatabaseAdvancedTest, TypedFileControlsAndTxnAndLimit) {
         EXPECT_NE(db.file_control_file_pointer(), nullptr);
         EXPECT_NE(db.file_control_vfs_pointer(), nullptr);
         EXPECT_GE(db.file_control_reserve_bytes(), 0);
-        // SQLITE_FCNTL_LOCK_TIMEOUT returns the previous timeout
-        EXPECT_EQ(db.file_control_lock_timeout(250), 0);
-        EXPECT_EQ(db.file_control_lock_timeout(0), 250);
+        // SQLITE_FCNTL_LOCK_TIMEOUT sets the timeout and returns the previous
+        // value (no separate query mode exists in SQLite).
+        EXPECT_EQ(
+            db.file_control_set_lock_timeout(std::chrono::milliseconds{250}),
+            std::chrono::milliseconds{0});
+        EXPECT_EQ(
+            db.file_control_set_lock_timeout(std::chrono::milliseconds{0}),
+            std::chrono::milliseconds{250});
+        EXPECT_THROW((void)db.file_control_set_lock_timeout(
+                         std::chrono::milliseconds{-1}),
+                     RangeError);
+        EXPECT_THROW((void)db.file_control_set_mmap_size(-1), RangeError);
+        EXPECT_THROW((void)db.file_control_set_reserve_bytes(-1), RangeError);
+        EXPECT_THROW((void)db.file_control_set_reserve_bytes(256), RangeError);
+        EXPECT_THROW((void)db.file_control_set_size_limit(-1), RangeError);
+
+        bool orig_psow = db.file_control_powersafe_overwrite();
+        EXPECT_EQ(db.file_control_set_powersafe_overwrite(!orig_psow),
+                  !orig_psow);
+        EXPECT_EQ(db.file_control_powersafe_overwrite(), !orig_psow);
+        EXPECT_EQ(db.file_control_set_powersafe_overwrite(orig_psow),
+                  orig_psow);
+
         EXPECT_NO_THROW(db.file_control_reset_cache());
 
         // TxnState::NoSuchSchema for missing schema
@@ -474,6 +513,64 @@ TEST(DatabaseAdvancedTest, TypedFileControlsAndTxnAndLimit) {
     }
 
     std::filesystem::remove(tmp);
+}
+
+TEST(DatabaseAdvancedTest, ClosedDatabaseGuards) {
+    Database closed;
+    EXPECT_FALSE(static_cast<bool>(closed));
+
+    // Operations requiring an open handle throw MisuseError instead of UB.
+    EXPECT_THROW(closed.execute("SELECT 1;"), MisuseError);
+    EXPECT_THROW(
+        closed.exec("SELECT 1;",
+                    [](std::span<const std::optional<std::string_view>>,
+                       std::span<const std::string_view>) { return true; }),
+        MisuseError);
+    EXPECT_THROW((void)closed.prepare("SELECT 1;"), MisuseError);
+    EXPECT_THROW((void)closed.db_config(DbConfig::Defensive, true),
+                 MisuseError);
+    EXPECT_THROW((void)closed.db_config_get(DbConfig::Defensive), MisuseError);
+    EXPECT_THROW((void)closed.limit(LimitCategory::SqlLength), MisuseError);
+    EXPECT_THROW((void)closed.set_limit(LimitCategory::SqlLength, 1024),
+                 MisuseError);
+    EXPECT_THROW((void)closed.db_status(DbStatusOp::CacheUsed), MisuseError);
+    EXPECT_THROW((void)closed.txn_state(), MisuseError);
+    EXPECT_THROW((void)closed.db_readonly(), MisuseError);
+    EXPECT_THROW((void)closed.is_readonly(), MisuseError);
+    EXPECT_THROW((void)closed.db_filename(), MisuseError);
+    EXPECT_THROW((void)closed.db_names(), MisuseError);
+    EXPECT_THROW((void)closed.active_statements(), MisuseError);
+    EXPECT_THROW((void)closed.get_clientdata("k"), MisuseError);
+    EXPECT_THROW((void)closed.file_control_vfs_name(), MisuseError);
+    EXPECT_THROW((void)closed.file_control_set_lock_timeout(
+                     std::chrono::milliseconds{10}),
+                 MisuseError);
+    EXPECT_THROW(closed.set_busy_timeout(std::chrono::milliseconds{10}),
+                 MisuseError);
+    EXPECT_THROW(closed.interrupt(), MisuseError);
+    EXPECT_THROW(closed.wal_checkpoint(), MisuseError);
+    EXPECT_THROW(closed.create_collation(
+                     "c", [](std::string_view, std::string_view) { return 0; }),
+                 MisuseError);
+
+    auto try_res = closed.try_prepare("SELECT 1;");
+    ASSERT_FALSE(try_res.has_value());
+    EXPECT_EQ(try_res.error().error_code(), ErrorCode::Misuse);
+
+    // noexcept accessors safely return sentinel defaults on a closed handle.
+    EXPECT_EQ(closed.last_insert_rowid(), 0);
+    EXPECT_EQ(closed.changes(), 0);
+    EXPECT_EQ(closed.changes64(), 0);
+    EXPECT_EQ(closed.total_changes(), 0);
+    EXPECT_EQ(closed.total_changes64(), 0);
+    EXPECT_EQ(closed.error_code(), ErrorCode::Misuse);
+    EXPECT_TRUE(closed.errmsg().empty());
+    EXPECT_EQ(closed.error_offset(), -1);
+    EXPECT_EQ(closed.system_errno(), 0);
+    EXPECT_FALSE(closed.is_interrupted());
+    EXPECT_TRUE(closed.is_autocommit());
+    EXPECT_FALSE(closed.db_name(0).has_value());
+    EXPECT_EQ(closed.next_stmt(), nullptr);
 }
 
 TEST(DatabaseAdvancedTest, TraceEventTriggerExpandedSqlAndClose) {

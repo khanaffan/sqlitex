@@ -90,10 +90,20 @@ class SQLITEX_EXPORT MemoryAllocator {
     public:
     virtual ~MemoryAllocator() = default;
 
+    /// Allocate at least `bytes` bytes, or return `nullptr` on failure or when
+    /// `bytes == 0`. Note: when `SQLITE_CONFIG_MEMSTATUS` is disabled, SQLite
+    /// may bypass `roundup()` and pass the raw size directly, so `alloc()` must
+    /// itself reject requests that are too large.
     virtual void* alloc(int bytes) noexcept = 0;
     virtual void free(void* ptr) noexcept = 0;
+    /// Resize `ptr` to at least `bytes` bytes. If `bytes == 0` (which can occur
+    /// when `roundup()` signals overflow by returning `0`), must return
+    /// `nullptr` and leave `ptr` unchanged.
     virtual void* realloc(void* ptr, int bytes) noexcept = 0;
     virtual int size(void* ptr) noexcept = 0;
+    /// Return the rounded-up allocation size (>= `bytes`), or `0` to cause the
+    /// allocation to fail (SQLite passes the return value directly to `alloc()`
+    /// or `realloc()`).
     virtual int roundup(int bytes) noexcept = 0;
     virtual int init() noexcept {
         return 0;

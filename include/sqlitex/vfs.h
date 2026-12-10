@@ -178,8 +178,11 @@ class SQLITEX_EXPORT Vfs {
                                           VfsOpenFlags flags,
                                           VfsOpenFlags& out_flags) = 0;
 
-    /// Delete a file (`xDelete`). Return `SQLITE_OK` (0) or
-    /// `SQLITE_IOERR_DELETE_NOENT` / error code.
+    /// Delete a file (`xDelete`). Must return `SQLITE_OK` (0) on success, or
+    /// `SQLITE_IOERR` / an `SQLITE_IOERR_*` extended code (such as
+    /// `SQLITE_IOERR_DELETE` or `SQLITE_IOERR_DELETE_NOENT`) on failure; any
+    /// other return code or thrown exception is coerced by the VFS shim to an
+    /// `SQLITE_IOERR_*` code to satisfy SQLite's `xDelete` contract.
     virtual int delete_file(std::string_view name, bool sync_dir) = 0;
 
     /// Test file existence or permissions (`xAccess`).

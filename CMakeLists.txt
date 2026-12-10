@@ -76,7 +76,7 @@ endif()
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite3/sqlite3.c")
     message(STATUS "SQLite3 amalgamation not found. Downloading...")
     file(DOWNLOAD
-        "https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip"
+        "https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip"
         "${CMAKE_CURRENT_BINARY_DIR}/sqlite-amalgamation.zip"
         STATUS DOWNLOAD_STATUS
     )
@@ -113,6 +113,7 @@ add_subdirectory(third_party/sqlite3)
 set(SQLITEX_SOURCES
     src/error.cpp
     src/sqlite.cpp
+    src/test_control.cpp
     src/database.cpp
     src/statement.cpp
     src/statement_cache.cpp
@@ -143,6 +144,7 @@ set(SQLITEX_HEADERS
     include/sqlitex/format.h
     include/sqlitex/error.h
     include/sqlitex/sqlite.h
+    include/sqlitex/test_control.h
     include/sqlitex/str.h
     include/sqlitex/mutex.h
     include/sqlitex/memory.h

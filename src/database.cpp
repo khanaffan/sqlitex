@@ -8,13 +8,29 @@
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
 
 namespace sqlitex {
+
+namespace {
+
+int clamp_ms_to_int(std::chrono::milliseconds d) noexcept {
+    auto ms = d.count();
+    if (ms <= 0) {
+        return 0;
+    }
+    constexpr auto kMaxInt =
+        static_cast<int64_t>(std::numeric_limits<int>::max());
+    return static_cast<int>(std::min<int64_t>(ms, kMaxInt));
+}
+
+} // anonymous namespace
 
 // ============================================================================
 // HookState — move-stable storage for per-connection callbacks and strings
@@ -704,6 +720,13 @@ std::shared_ptr<DbLifetime> DatabaseAccess::lifetime(
 
 } // namespace detail
 
+sqlite3* Database::require_open() const {
+    if (!db_holder_) {
+        throw MisuseError(ErrorCode::Misuse, "Database is not open");
+    }
+    return const_cast<sqlite3*>(db_holder_.get());
+}
+
 StatementCache& Database::ensure_statement_cache() {
     if (!stmt_cache_) {
         stmt_cache_ = StatementCache(*this, StatementCache::kDefaultCapacity);
@@ -772,16 +795,17 @@ Statement Database::prepare(std::string_view sql, std::string_view& tail) {
 
 Statement Database::prepare_v3(std::string_view sql, PrepareFlags flags,
                                std::string_view* tail) {
+    sqlite3* h = require_open();
     sqlite3_stmt* stmt = nullptr;
     const char* raw_tail = nullptr;
     std::string sql_str(sql);
 
-    detail::AuthSink sink(db_holder_.get());
-    int rc = sqlite3_prepare_v3(db_holder_.get(), sql_str.c_str(),
-                                static_cast<int>(sql_str.size()), flags.raw(),
-                                &stmt, &raw_tail);
+    detail::AuthSink sink(h);
+    int rc =
+        sqlite3_prepare_v3(h, sql_str.c_str(), static_cast<int>(sql_str.size()),
+                           flags.raw(), &stmt, &raw_tail);
     sink.check(rc);
-    throw_on_error(rc, db_holder_.get());
+    throw_on_error(rc, h);
 
     if (tail != nullptr) {
         if (raw_tail != nullptr) {
@@ -799,6 +823,10 @@ Statement Database::prepare_v3(std::string_view sql, PrepareFlags flags,
 Expected<Statement> Database::try_prepare(std::string_view sql,
                                           PrepareFlags flags,
                                           std::string_view* tail) {
+    if (!db_holder_) {
+        return std::unexpected(
+            Error(ErrorCode::Misuse, "Database is not open"));
+    }
     sqlite3_stmt* stmt = nullptr;
     const char* raw_tail = nullptr;
     std::string sql_str(sql);
@@ -825,22 +853,22 @@ Expected<Statement> Database::try_prepare(std::string_view sql,
 }
 
 void Database::execute(std::string_view sql) {
+    sqlite3* h = require_open();
     std::string sql_str(sql);
     char* err_msg = nullptr;
 
-    detail::AuthSink sink(db_holder_.get());
-    int rc = sqlite3_exec(db_holder_.get(), sql_str.c_str(), nullptr, nullptr,
-                          &err_msg);
+    detail::AuthSink sink(h);
+    int rc = sqlite3_exec(h, sql_str.c_str(), nullptr, nullptr, &err_msg);
     if (rc != SQLITE_OK) {
         if ((rc & ~0xFF) == 0) {
-            int const ext = sqlite3_extended_errcode(db_holder_.get());
+            int const ext = sqlite3_extended_errcode(h);
             if ((ext & 0xFF) == (rc & 0xFF)) {
                 rc = ext;
             }
         }
         // err_msg may carry more detail than sqlite3_errmsg; use it when
         // present.
-        std::string msg(err_msg ? err_msg : sqlite3_errmsg(db_holder_.get()));
+        std::string msg(err_msg ? err_msg : sqlite3_errmsg(h));
         sqlite3_free(err_msg);
         sink.check(rc, msg.c_str());
         throw_on_error(rc, msg.c_str());
@@ -848,6 +876,7 @@ void Database::execute(std::string_view sql) {
 }
 
 void Database::exec(std::string_view sql, RowCallback cb) {
+    (void)require_open();
     std::string sql_str(sql);
 
     // Context passed through the C shim: callback pointer, pending exception,
@@ -980,17 +1009,17 @@ void Database::rollback() {
 
 SerializedDatabase Database::serialize(std::string_view schema,
                                        SerializeFlags flags) {
+    sqlite3* h = require_open();
     std::string schema_str(schema);
     sqlite3_int64 sz = 0;
-    unsigned char* buf = sqlite3_serialize(db_holder_.get(), schema_str.c_str(),
-                                           &sz, flags.raw());
+    unsigned char* buf =
+        sqlite3_serialize(h, schema_str.c_str(), &sz, flags.raw());
     if (buf == nullptr) {
         if (flags.contains(SerializeFlag::NoCopy)) {
             return SerializedDatabase{};
         }
-        int rc = sqlite3_errcode(db_holder_.get());
-        throw_sqlite_error(rc != SQLITE_OK ? rc : SQLITE_ERROR,
-                           db_holder_.get());
+        int rc = sqlite3_errcode(h);
+        throw_sqlite_error(rc != SQLITE_OK ? rc : SQLITE_ERROR, h);
     }
     bool const owned = !flags.contains(SerializeFlag::NoCopy);
     return SerializedDatabase(buf, static_cast<int64_t>(sz), owned);
@@ -1134,27 +1163,30 @@ void Database::deserialize(std::string_view schema, std::span<std::byte> buffer,
 // ============================================================================
 
 void Database::wal_checkpoint(std::string_view db_name) {
+    sqlite3* h = require_open();
     std::string name(db_name);
     const char* z_db = db_name.empty() ? nullptr : name.c_str();
-    int rc = sqlite3_wal_checkpoint(db_holder_.get(), z_db);
-    throw_on_error(rc, db_holder_.get());
+    int rc = sqlite3_wal_checkpoint(h, z_db);
+    throw_on_error(rc, h);
 }
 
 CheckpointResult Database::wal_checkpoint_v2(CheckpointMode mode,
                                              std::string_view db_name) {
+    sqlite3* h = require_open();
     std::string name(db_name);
     const char* z_db = db_name.empty() ? nullptr : name.c_str();
     CheckpointResult res;
-    int rc = sqlite3_wal_checkpoint_v2(db_holder_.get(), z_db,
-                                       static_cast<int>(mode), &res.log_frames,
-                                       &res.checkpointed_frames);
-    throw_on_error(rc, db_holder_.get());
+    int rc =
+        sqlite3_wal_checkpoint_v2(h, z_db, static_cast<int>(mode),
+                                  &res.log_frames, &res.checkpointed_frames);
+    throw_on_error(rc, h);
     return res;
 }
 
 void Database::wal_autocheckpoint(int pages) {
-    int rc = sqlite3_wal_autocheckpoint(db_holder_.get(), pages);
-    throw_on_error(rc, db_holder_.get());
+    sqlite3* h = require_open();
+    int rc = sqlite3_wal_autocheckpoint(h, pages);
+    throw_on_error(rc, h);
 }
 
 // ============================================================================
@@ -1207,8 +1239,9 @@ void collation_destroy_shim(void* pCtx) noexcept {
 } // anonymous namespace
 
 void Database::set_wal_hook(WalHook cb) {
+    sqlite3* h = require_open();
     if (!cb) {
-        sqlite3_wal_hook(db_holder_.get(), nullptr, nullptr);
+        sqlite3_wal_hook(h, nullptr, nullptr);
         if (hooks_) {
             hooks_->wal_hook = nullptr;
         }
@@ -1216,12 +1249,13 @@ void Database::set_wal_hook(WalHook cb) {
     }
     auto& state = ensure_hooks();
     state.wal_hook = std::move(cb);
-    sqlite3_wal_hook(db_holder_.get(), &HookState::wal_hook_shim, &state);
+    sqlite3_wal_hook(h, &HookState::wal_hook_shim, &state);
 }
 
 void Database::set_update_hook(UpdateHook cb) {
+    sqlite3* h = require_open();
     if (!cb) {
-        sqlite3_update_hook(db_holder_.get(), nullptr, nullptr);
+        sqlite3_update_hook(h, nullptr, nullptr);
         if (hooks_) {
             hooks_->update_hook = nullptr;
         }
@@ -1229,12 +1263,13 @@ void Database::set_update_hook(UpdateHook cb) {
     }
     auto& state = ensure_hooks();
     state.update_hook = std::move(cb);
-    sqlite3_update_hook(db_holder_.get(), &HookState::update_hook_shim, &state);
+    sqlite3_update_hook(h, &HookState::update_hook_shim, &state);
 }
 
 void Database::set_commit_hook(CommitHook cb) {
+    sqlite3* h = require_open();
     if (!cb) {
-        sqlite3_commit_hook(db_holder_.get(), nullptr, nullptr);
+        sqlite3_commit_hook(h, nullptr, nullptr);
         if (hooks_) {
             hooks_->commit_hook = nullptr;
         }
@@ -1242,12 +1277,13 @@ void Database::set_commit_hook(CommitHook cb) {
     }
     auto& state = ensure_hooks();
     state.commit_hook = std::move(cb);
-    sqlite3_commit_hook(db_holder_.get(), &HookState::commit_hook_shim, &state);
+    sqlite3_commit_hook(h, &HookState::commit_hook_shim, &state);
 }
 
 void Database::set_rollback_hook(RollbackHook cb) {
+    sqlite3* h = require_open();
     if (!cb) {
-        sqlite3_rollback_hook(db_holder_.get(), nullptr, nullptr);
+        sqlite3_rollback_hook(h, nullptr, nullptr);
         if (hooks_) {
             hooks_->rollback_hook = nullptr;
         }
@@ -1255,13 +1291,13 @@ void Database::set_rollback_hook(RollbackHook cb) {
     }
     auto& state = ensure_hooks();
     state.rollback_hook = std::move(cb);
-    sqlite3_rollback_hook(db_holder_.get(), &HookState::rollback_hook_shim,
-                          &state);
+    sqlite3_rollback_hook(h, &HookState::rollback_hook_shim, &state);
 }
 
 void Database::set_preupdate_hook(PreupdateHook cb) {
+    sqlite3* h = require_open();
     if (!cb) {
-        sqlite3_preupdate_hook(db_holder_.get(), nullptr, nullptr);
+        sqlite3_preupdate_hook(h, nullptr, nullptr);
         if (hooks_) {
             hooks_->preupdate_hook = nullptr;
         }
@@ -1269,29 +1305,30 @@ void Database::set_preupdate_hook(PreupdateHook cb) {
     }
     auto& state = ensure_hooks();
     state.preupdate_hook = std::move(cb);
-    sqlite3_preupdate_hook(db_holder_.get(), &HookState::preupdate_hook_shim,
-                           &state);
+    sqlite3_preupdate_hook(h, &HookState::preupdate_hook_shim, &state);
 }
 
 void Database::set_trace_hook(TraceFlags mask, TraceHook cb) {
+    sqlite3* h = require_open();
     if (!cb || mask.empty()) {
-        int rc = sqlite3_trace_v2(db_holder_.get(), 0, nullptr, nullptr);
+        int rc = sqlite3_trace_v2(h, 0, nullptr, nullptr);
         if (hooks_) {
             hooks_->trace_hook = nullptr;
         }
-        throw_on_error(rc, db_holder_.get());
+        throw_on_error(rc, h);
         return;
     }
     auto& state = ensure_hooks();
     state.trace_hook = std::move(cb);
-    int rc = sqlite3_trace_v2(db_holder_.get(), mask.raw(),
-                              &HookState::trace_hook_shim, &state);
-    throw_on_error(rc, db_holder_.get());
+    int rc =
+        sqlite3_trace_v2(h, mask.raw(), &HookState::trace_hook_shim, &state);
+    throw_on_error(rc, h);
 }
 
 void Database::set_progress_handler(int n_ops, ProgressHandler cb) {
+    sqlite3* h = require_open();
     if (!cb || n_ops <= 0) {
-        sqlite3_progress_handler(db_holder_.get(), 0, nullptr, nullptr);
+        sqlite3_progress_handler(h, 0, nullptr, nullptr);
         if (hooks_) {
             hooks_->progress_handler = nullptr;
         }
@@ -1299,57 +1336,57 @@ void Database::set_progress_handler(int n_ops, ProgressHandler cb) {
     }
     auto& state = ensure_hooks();
     state.progress_handler = std::move(cb);
-    sqlite3_progress_handler(db_holder_.get(), n_ops,
-                             &HookState::progress_handler_shim, &state);
+    sqlite3_progress_handler(h, n_ops, &HookState::progress_handler_shim,
+                             &state);
 }
 
 void Database::set_busy_handler(BusyHandler cb) {
+    sqlite3* h = require_open();
     if (!cb) {
-        int rc = sqlite3_busy_handler(db_holder_.get(), nullptr, nullptr);
+        int rc = sqlite3_busy_handler(h, nullptr, nullptr);
         if (hooks_) {
             hooks_->busy_handler = nullptr;
         }
-        throw_on_error(rc, db_holder_.get());
+        throw_on_error(rc, h);
         return;
     }
     auto& state = ensure_hooks();
     state.busy_handler = std::move(cb);
-    int rc = sqlite3_busy_handler(db_holder_.get(),
-                                  &HookState::busy_handler_shim, &state);
-    throw_on_error(rc, db_holder_.get());
+    int rc = sqlite3_busy_handler(h, &HookState::busy_handler_shim, &state);
+    throw_on_error(rc, h);
 }
 
 void Database::set_autovacuum_pages(AutovacuumPagesHook cb) {
+    sqlite3* h = require_open();
     if (!cb) {
-        int rc = sqlite3_autovacuum_pages(db_holder_.get(), nullptr, nullptr,
-                                          nullptr);
-        throw_on_error(rc, db_holder_.get());
+        int rc = sqlite3_autovacuum_pages(h, nullptr, nullptr, nullptr);
+        throw_on_error(rc, h);
         return;
     }
     auto* ctx = new AutovacuumPagesHook(std::move(cb));
-    int rc = sqlite3_autovacuum_pages(db_holder_.get(), &autovacuum_pages_shim,
-                                      ctx, &autovacuum_pages_destroy);
+    int rc = sqlite3_autovacuum_pages(h, &autovacuum_pages_shim, ctx,
+                                      &autovacuum_pages_destroy);
     if (rc != SQLITE_OK) {
         // sqlite3_autovacuum_pages does NOT call xDestroy on failure.
         delete ctx;
-        throw_sqlite_error(rc, db_holder_.get());
+        throw_sqlite_error(rc, h);
     }
 }
 
 void Database::unlock_notify(UnlockNotifyHook cb) {
+    sqlite3* h = require_open();
     if (!cb) {
-        int rc = sqlite3_unlock_notify(db_holder_.get(), nullptr, nullptr);
+        int rc = sqlite3_unlock_notify(h, nullptr, nullptr);
         if (hooks_) {
             hooks_->unlock_notify = nullptr;
         }
-        throw_on_error(rc, db_holder_.get());
+        throw_on_error(rc, h);
         return;
     }
     auto& state = ensure_hooks();
     state.unlock_notify = std::move(cb);
-    int rc = sqlite3_unlock_notify(db_holder_.get(),
-                                   &HookState::unlock_notify_shim, &state);
-    throw_on_error(rc, db_holder_.get());
+    int rc = sqlite3_unlock_notify(h, &HookState::unlock_notify_shim, &state);
+    throw_on_error(rc, h);
 }
 
 void Database::set_authorizer(AuthorizerCallback cb) {
@@ -1385,9 +1422,9 @@ void Database::set_authorizer(AuthorizerCallback cb) {
 
 void Database::setlk_timeout(std::chrono::milliseconds timeout,
                              SetlkFlags flags) {
-    int rc = sqlite3_setlk_timeout(
-        db_holder_.get(), static_cast<int>(timeout.count()), flags.raw());
-    throw_on_error(rc, db_holder_.get());
+    sqlite3* h = require_open();
+    int rc = sqlite3_setlk_timeout(h, clamp_ms_to_int(timeout), flags.raw());
+    throw_on_error(rc, h);
 }
 
 // ============================================================================
@@ -1396,6 +1433,7 @@ void Database::setlk_timeout(std::chrono::milliseconds timeout,
 
 void Database::create_collation(std::string_view name, CollationCallback cb,
                                 TextEncoding encoding) {
+    sqlite3* h = require_open();
     std::string name_str(name);
     if (!cb) {
         drop_collation(name, encoding);
@@ -1403,60 +1441,62 @@ void Database::create_collation(std::string_view name, CollationCallback cb,
     }
     auto* ctx = new CollationCallback(std::move(cb));
     int rc = sqlite3_create_collation_v2(
-        db_holder_.get(), name_str.c_str(), static_cast<int>(encoding), ctx,
+        h, name_str.c_str(), static_cast<int>(encoding), ctx,
         &collation_compare_shim, &collation_destroy_shim);
     if (rc != SQLITE_OK) {
-        // Note: SQLite calls xDestroy on error in sqlite3_create_collation_v2,
-        // except when db is NULL/misuse; only throw after checking.
-        throw_sqlite_error(rc, db_holder_.get());
+        // SQLite invokes xDestroy on error when db is valid.
+        throw_sqlite_error(rc, h);
     }
 }
 
 void Database::drop_collation(std::string_view name, TextEncoding encoding) {
+    sqlite3* h = require_open();
     std::string name_str(name);
-    int rc = sqlite3_create_collation_v2(db_holder_.get(), name_str.c_str(),
+    int rc = sqlite3_create_collation_v2(h, name_str.c_str(),
                                          static_cast<int>(encoding), nullptr,
                                          nullptr, nullptr);
-    throw_on_error(rc, db_holder_.get());
+    throw_on_error(rc, h);
 }
 
 void Database::set_collation_needed(CollationNeededCallback cb) {
+    sqlite3* h = require_open();
     if (!cb) {
-        int rc = sqlite3_collation_needed(db_holder_.get(), nullptr, nullptr);
+        int rc = sqlite3_collation_needed(h, nullptr, nullptr);
         if (hooks_) {
             hooks_->collation_needed = nullptr;
         }
-        throw_on_error(rc, db_holder_.get());
+        throw_on_error(rc, h);
         return;
     }
     auto& state = ensure_hooks();
     state.collation_needed = std::move(cb);
-    int rc = sqlite3_collation_needed(db_holder_.get(), &state,
-                                      &HookState::collation_needed_shim);
-    throw_on_error(rc, db_holder_.get());
+    int rc =
+        sqlite3_collation_needed(h, &state, &HookState::collation_needed_shim);
+    throw_on_error(rc, h);
 }
 
 void Database::enable_load_extension(bool enable) {
-    int rc = sqlite3_enable_load_extension(db_holder_.get(), enable ? 1 : 0);
-    throw_on_error(rc, db_holder_.get());
+    sqlite3* h = require_open();
+    int rc = sqlite3_enable_load_extension(h, enable ? 1 : 0);
+    throw_on_error(rc, h);
 }
 
 void Database::load_extension(std::string_view path,
                               std::string_view entry_point) {
+    sqlite3* h = require_open();
     std::string path_str(path);
     std::string proc_str(entry_point);
     const char* z_proc = entry_point.empty() ? nullptr : proc_str.c_str();
     char* err_msg = nullptr;
-    int rc = sqlite3_load_extension(db_holder_.get(), path_str.c_str(), z_proc,
-                                    &err_msg);
+    int rc = sqlite3_load_extension(h, path_str.c_str(), z_proc, &err_msg);
     if (rc != SQLITE_OK) {
         if ((rc & ~0xFF) == 0) {
-            int const ext = sqlite3_extended_errcode(db_holder_.get());
+            int const ext = sqlite3_extended_errcode(h);
             if ((ext & 0xFF) == (rc & 0xFF)) {
                 rc = ext;
             }
         }
-        std::string msg(err_msg ? err_msg : sqlite3_errmsg(db_holder_.get()));
+        std::string msg(err_msg ? err_msg : sqlite3_errmsg(h));
         sqlite3_free(err_msg);
         throw_on_error(rc, msg.c_str());
     }
@@ -1467,65 +1507,61 @@ void Database::load_extension(std::string_view path,
 // ============================================================================
 
 bool Database::db_config(DbConfig op, bool enable) {
+    sqlite3* h = require_open();
     int out = 0;
-    int rc = sqlite3_db_config(db_holder_.get(), static_cast<int>(op),
-                               enable ? 1 : 0, &out);
-    throw_on_error(rc, db_holder_.get());
+    int rc = sqlite3_db_config(h, static_cast<int>(op), enable ? 1 : 0, &out);
+    throw_on_error(rc, h);
     return out != 0;
 }
 
 bool Database::db_config_get(DbConfig op) const {
+    sqlite3* h = require_open();
     int out = 0;
-    int rc = sqlite3_db_config(const_cast<sqlite3*>(db_holder_.get()),
-                               static_cast<int>(op), -1, &out);
-    throw_on_error(rc, db_holder_.get());
+    int rc = sqlite3_db_config(h, static_cast<int>(op), -1, &out);
+    throw_on_error(rc, h);
     return out != 0;
 }
 
 void Database::set_main_db_name(std::string_view name) {
+    sqlite3* h = require_open();
     auto& state = ensure_hooks();
     // Allocate a new string first, register it, then keep it alive for the
     // lifetime of the connection (SQLite does not copy the pointer).
     std::string next_name(name);
     state.main_db_name = std::move(next_name);
-    int rc = sqlite3_db_config(db_holder_.get(), SQLITE_DBCONFIG_MAINDBNAME,
+    int rc = sqlite3_db_config(h, SQLITE_DBCONFIG_MAINDBNAME,
                                state.main_db_name.c_str());
-    throw_on_error(rc, db_holder_.get());
+    throw_on_error(rc, h);
 }
 
 void Database::set_lookaside(void* buf, int slot_size, int slot_count) {
-    int rc = sqlite3_db_config(db_holder_.get(), SQLITE_DBCONFIG_LOOKASIDE, buf,
-                               slot_size, slot_count);
-    throw_on_error(rc, db_holder_.get());
+    sqlite3* h = require_open();
+    int rc = sqlite3_db_config(h, SQLITE_DBCONFIG_LOOKASIDE, buf, slot_size,
+                               slot_count);
+    throw_on_error(rc, h);
 }
 
-int Database::set_fp_digits(int digits) {
-    int out = 0;
-    int rc = sqlite3_db_config(db_holder_.get(), SQLITE_DBCONFIG_FP_DIGITS,
-                               digits, &out);
-    throw_on_error(rc, db_holder_.get());
-    return out;
+int Database::limit(LimitCategory id) const {
+    sqlite3* h = require_open();
+    return sqlite3_limit(h, static_cast<int>(id), -1);
 }
 
-int Database::fp_digits() const {
-    int out = 0;
-    int rc = sqlite3_db_config(const_cast<sqlite3*>(db_holder_.get()),
-                               SQLITE_DBCONFIG_FP_DIGITS, 0, &out);
-    throw_on_error(rc, db_holder_.get());
-    return out;
-}
-
-int Database::limit(LimitCategory id, int new_val) {
-    return sqlite3_limit(db_holder_.get(), static_cast<int>(id), new_val);
+int Database::set_limit(LimitCategory id, int new_val) {
+    sqlite3* h = require_open();
+    if (new_val < 0) {
+        throw RangeError(ErrorCode::Range,
+                         "Database::set_limit(): limit must be non-negative");
+    }
+    return sqlite3_limit(h, static_cast<int>(id), new_val);
 }
 
 DbStatusResult Database::db_status(DbStatusOp op, bool reset_highwater) const {
+    sqlite3* h = require_open();
     sqlite3_int64 cur = 0;
     sqlite3_int64 hiwtr = 0;
-    int rc = sqlite3_db_status64(const_cast<sqlite3*>(db_holder_.get()),
-                                 static_cast<int>(op), &cur, &hiwtr,
+    int rc = sqlite3_db_status64(h, static_cast<int>(op), &cur, &hiwtr,
                                  reset_highwater ? 1 : 0);
-    throw_on_error(rc, db_holder_.get());
+    throw_on_error(rc, h);
     return DbStatusResult{static_cast<int64_t>(cur),
                           static_cast<int64_t>(hiwtr)};
 }
@@ -1535,36 +1571,43 @@ DbStatusResult Database::db_status(DbStatusOp op, bool reset_highwater) const {
 // ============================================================================
 
 int64_t Database::last_insert_rowid() const noexcept {
-    return sqlite3_last_insert_rowid(db_holder_.get());
+    return db_holder_ ? sqlite3_last_insert_rowid(db_holder_.get()) : 0;
 }
 
 void Database::set_last_insert_rowid(int64_t rowid) noexcept {
-    sqlite3_set_last_insert_rowid(db_holder_.get(),
-                                  static_cast<sqlite3_int64>(rowid));
+    if (db_holder_) {
+        sqlite3_set_last_insert_rowid(db_holder_.get(),
+                                      static_cast<sqlite3_int64>(rowid));
+    }
 }
 
 int Database::changes() const noexcept {
-    return sqlite3_changes(db_holder_.get());
+    return db_holder_ ? sqlite3_changes(db_holder_.get()) : 0;
 }
 
 int64_t Database::changes64() const noexcept {
-    return static_cast<int64_t>(sqlite3_changes64(db_holder_.get()));
+    return db_holder_
+               ? static_cast<int64_t>(sqlite3_changes64(db_holder_.get()))
+               : 0;
 }
 
 int64_t Database::total_changes() const noexcept {
-    return sqlite3_total_changes(db_holder_.get());
+    return db_holder_ ? sqlite3_total_changes(db_holder_.get()) : 0;
 }
 
 int64_t Database::total_changes64() const noexcept {
-    return static_cast<int64_t>(sqlite3_total_changes64(db_holder_.get()));
+    return db_holder_
+               ? static_cast<int64_t>(sqlite3_total_changes64(db_holder_.get()))
+               : 0;
 }
 
 int Database::errcode() const noexcept {
-    return sqlite3_errcode(db_holder_.get());
+    return db_holder_ ? sqlite3_errcode(db_holder_.get()) : SQLITE_MISUSE;
 }
 
 int Database::extended_errcode() const noexcept {
-    return sqlite3_extended_errcode(db_holder_.get());
+    return db_holder_ ? sqlite3_extended_errcode(db_holder_.get())
+                      : SQLITE_MISUSE;
 }
 
 ErrorCode Database::error_code() const noexcept {
@@ -1576,52 +1619,59 @@ ExtendedErrorCode Database::extended_error_code() const noexcept {
 }
 
 std::string_view Database::errmsg() const noexcept {
+    if (!db_holder_) {
+        return {};
+    }
     const char* msg = sqlite3_errmsg(db_holder_.get());
     return msg ? std::string_view(msg) : std::string_view{};
 }
 
 int Database::error_offset() const noexcept {
-    return sqlite3_error_offset(db_holder_.get());
+    return db_holder_ ? sqlite3_error_offset(db_holder_.get()) : -1;
 }
 
 int Database::system_errno() const noexcept {
-    return sqlite3_system_errno(db_holder_.get());
+    return db_holder_ ? sqlite3_system_errno(db_holder_.get()) : 0;
 }
 
 void Database::set_extended_result_codes(bool enable) {
-    int rc = sqlite3_extended_result_codes(db_holder_.get(), enable ? 1 : 0);
-    throw_on_error(rc, db_holder_.get());
+    sqlite3* h = require_open();
+    int rc = sqlite3_extended_result_codes(h, enable ? 1 : 0);
+    throw_on_error(rc, h);
 }
 
 int Database::set_errmsg(int errcode, std::string_view msg) {
+    sqlite3* h = require_open();
     std::string msg_str(msg);
     const char* z_msg = msg.empty() ? nullptr : msg_str.c_str();
-    return sqlite3_set_errmsg(db_holder_.get(), errcode, z_msg);
+    return sqlite3_set_errmsg(h, errcode, z_msg);
 }
 
 void Database::interrupt() {
-    sqlite3_interrupt(db_holder_.get());
+    sqlite3* h = require_open();
+    sqlite3_interrupt(h);
 }
 
 bool Database::is_interrupted() const noexcept {
-    return sqlite3_is_interrupted(const_cast<sqlite3*>(db_holder_.get())) != 0;
+    return db_holder_ ? sqlite3_is_interrupted(
+                            const_cast<sqlite3*>(db_holder_.get())) != 0
+                      : false;
 }
 
 void Database::set_busy_timeout(std::chrono::milliseconds timeout) {
-    throw_on_error(sqlite3_busy_timeout(db_holder_.get(),
-                                        static_cast<int>(timeout.count())),
-                   db_holder_.get());
+    sqlite3* h = require_open();
+    throw_on_error(sqlite3_busy_timeout(h, clamp_ms_to_int(timeout)), h);
 }
 
 bool Database::is_autocommit() const noexcept {
-    return sqlite3_get_autocommit(db_holder_.get()) != 0;
+    return db_holder_ ? sqlite3_get_autocommit(db_holder_.get()) != 0 : true;
 }
 
-TxnState Database::txn_state(std::string_view schema) const noexcept {
+TxnState Database::txn_state(std::string_view schema) const {
+    sqlite3* h = require_open();
     std::string schema_str(schema);
     const char* z_schema = schema.empty() ? nullptr : schema_str.c_str();
-    int st =
-        sqlite3_txn_state(const_cast<sqlite3*>(db_holder_.get()), z_schema);
+    int st = sqlite3_txn_state(h, z_schema);
     switch (st) {
     case -1:
         return TxnState::NoSuchSchema;
@@ -1635,10 +1685,10 @@ TxnState Database::txn_state(std::string_view schema) const noexcept {
     }
 }
 
-DbReadOnlyState Database::db_readonly(std::string_view schema) const noexcept {
+DbReadOnlyState Database::db_readonly(std::string_view schema) const {
+    sqlite3* h = require_open();
     std::string schema_str(schema);
-    int const st = sqlite3_db_readonly(const_cast<sqlite3*>(db_holder_.get()),
-                                       schema_str.c_str());
+    int const st = sqlite3_db_readonly(h, schema_str.c_str());
     if (st == 1) {
         return DbReadOnlyState::ReadOnly;
     }
@@ -1649,24 +1699,30 @@ DbReadOnlyState Database::db_readonly(std::string_view schema) const noexcept {
 }
 
 MutexRef Database::mutex() const noexcept {
-    return MutexRef(sqlite3_db_mutex(const_cast<sqlite3*>(db_holder_.get())));
+    return db_holder_ ? MutexRef(sqlite3_db_mutex(
+                            const_cast<sqlite3*>(db_holder_.get())))
+                      : MutexRef(nullptr);
 }
 
 MutexLock Database::lock() const noexcept {
     return MutexLock(mutex());
 }
 
-bool Database::is_readonly(std::string_view schema) const noexcept {
+bool Database::is_readonly(std::string_view schema) const {
     return db_readonly(schema) == DbReadOnlyState::ReadOnly;
 }
 
 std::string_view Database::db_filename(std::string_view db_name) const {
+    sqlite3* h = require_open();
     std::string name(db_name);
-    const char* fname = sqlite3_db_filename(db_holder_.get(), name.c_str());
+    const char* fname = sqlite3_db_filename(h, name.c_str());
     return fname ? std::string_view(fname) : std::string_view{};
 }
 
 std::optional<std::string_view> Database::db_name(int index) const noexcept {
+    if (!db_holder_) {
+        return std::nullopt;
+    }
     const char* name =
         sqlite3_db_name(const_cast<sqlite3*>(db_holder_.get()), index);
     if (name == nullptr) {
@@ -1676,10 +1732,10 @@ std::optional<std::string_view> Database::db_name(int index) const noexcept {
 }
 
 std::vector<std::string> Database::db_names() const {
+    sqlite3* h = require_open();
     std::vector<std::string> result;
     for (int i = 0;; ++i) {
-        const char* name =
-            sqlite3_db_name(const_cast<sqlite3*>(db_holder_.get()), i);
+        const char* name = sqlite3_db_name(h, i);
         if (name == nullptr) {
             break;
         }
@@ -1689,20 +1745,25 @@ std::vector<std::string> Database::db_names() const {
 }
 
 void Database::db_cacheflush() {
-    int rc = sqlite3_db_cacheflush(db_holder_.get());
-    throw_on_error(rc, db_holder_.get());
+    sqlite3* h = require_open();
+    int rc = sqlite3_db_cacheflush(h);
+    throw_on_error(rc, h);
 }
 
 void Database::db_release_memory() {
-    int rc = sqlite3_db_release_memory(db_holder_.get());
-    throw_on_error(rc, db_holder_.get());
+    sqlite3* h = require_open();
+    int rc = sqlite3_db_release_memory(h);
+    throw_on_error(rc, h);
 }
 
 sqlite3_stmt* Database::next_stmt(sqlite3_stmt* prev) const noexcept {
-    return sqlite3_next_stmt(const_cast<sqlite3*>(db_holder_.get()), prev);
+    return db_holder_
+               ? sqlite3_next_stmt(const_cast<sqlite3*>(db_holder_.get()), prev)
+               : nullptr;
 }
 
 std::vector<sqlite3_stmt*> Database::active_statements() const {
+    (void)require_open();
     std::vector<sqlite3_stmt*> stmts;
     sqlite3_stmt* cur = nullptr;
     while ((cur = next_stmt(cur)) != nullptr) {
@@ -1714,6 +1775,7 @@ std::vector<sqlite3_stmt*> Database::active_statements() const {
 ColumnMetadata Database::table_column_metadata(std::string_view table,
                                                std::string_view column,
                                                std::string_view db_name) const {
+    sqlite3* h = require_open();
     std::string db_str(db_name);
     std::string tbl_str(table);
     std::string col_str(column);
@@ -1724,10 +1786,9 @@ ColumnMetadata Database::table_column_metadata(std::string_view table,
     int primary_key = 0;
     int auto_inc = 0;
     int rc = sqlite3_table_column_metadata(
-        const_cast<sqlite3*>(db_holder_.get()), z_db, tbl_str.c_str(),
-        col_str.c_str(), &data_type, &coll_seq, &not_null, &primary_key,
-        &auto_inc);
-    throw_on_error(rc, db_holder_.get());
+        h, z_db, tbl_str.c_str(), col_str.c_str(), &data_type, &coll_seq,
+        &not_null, &primary_key, &auto_inc);
+    throw_on_error(rc, h);
     ColumnMetadata meta;
     if (data_type != nullptr) {
         meta.data_type = data_type;
@@ -1743,33 +1804,35 @@ ColumnMetadata Database::table_column_metadata(std::string_view table,
 
 bool Database::table_exists(std::string_view table,
                             std::string_view db_name) const {
+    sqlite3* h = require_open();
     std::string db_str(db_name);
     std::string tbl_str(table);
     const char* z_db = db_name.empty() ? nullptr : db_str.c_str();
-    int rc = sqlite3_table_column_metadata(
-        const_cast<sqlite3*>(db_holder_.get()), z_db, tbl_str.c_str(), nullptr,
-        nullptr, nullptr, nullptr, nullptr, nullptr);
+    int rc = sqlite3_table_column_metadata(h, z_db, tbl_str.c_str(), nullptr,
+                                           nullptr, nullptr, nullptr, nullptr,
+                                           nullptr);
     return rc == SQLITE_OK;
 }
 
 void Database::set_clientdata(std::string_view name, void* data,
                               void (*destructor)(void*)) {
+    sqlite3* h = require_open();
     std::string name_str(name);
-    int rc = sqlite3_set_clientdata(db_holder_.get(), name_str.c_str(), data,
-                                    destructor);
-    throw_on_error(rc, db_holder_.get());
+    int rc = sqlite3_set_clientdata(h, name_str.c_str(), data, destructor);
+    throw_on_error(rc, h);
 }
 
-void* Database::get_clientdata(std::string_view name) const noexcept {
+void* Database::get_clientdata(std::string_view name) const {
+    sqlite3* h = require_open();
     std::string name_str(name);
-    return sqlite3_get_clientdata(const_cast<sqlite3*>(db_holder_.get()),
-                                  name_str.c_str());
+    return sqlite3_get_clientdata(h, name_str.c_str());
 }
 
 int Database::file_control(std::string_view schema, int op, void* arg) {
+    sqlite3* h = require_open();
     std::string schema_str(schema);
     const char* z_schema = schema.empty() ? nullptr : schema_str.c_str();
-    return sqlite3_file_control(db_holder_.get(), z_schema, op, arg);
+    return sqlite3_file_control(h, z_schema, op, arg);
 }
 
 int Database::file_control(std::string_view schema, FileControlOp op,
@@ -1778,165 +1841,248 @@ int Database::file_control(std::string_view schema, FileControlOp op,
 }
 
 std::string Database::file_control_vfs_name(std::string_view schema) const {
+    sqlite3* h = require_open();
     char* z_name = nullptr;
     std::string schema_str(schema);
     const char* z_schema = schema.empty() ? nullptr : schema_str.c_str();
-    int rc = sqlite3_file_control(const_cast<sqlite3*>(db_holder_.get()),
-                                  z_schema, SQLITE_FCNTL_VFSNAME, &z_name);
+    int rc = sqlite3_file_control(h, z_schema, SQLITE_FCNTL_VFSNAME, &z_name);
     std::string out = z_name ? std::string(z_name) : std::string{};
     sqlite3_free(z_name);
-    throw_on_error(rc, db_holder_.get());
+    throw_on_error(rc, h);
     return out;
 }
 
 void Database::file_control_size_hint(int64_t size, std::string_view schema) {
+    sqlite3* h = require_open();
     sqlite3_int64 sz = static_cast<sqlite3_int64>(size);
     int rc = file_control(schema, FileControlOp::SizeHint, &sz);
-    throw_on_error(rc, db_holder_.get());
+    throw_on_error(rc, h);
 }
 
 void Database::file_control_chunk_size(int chunk_size,
                                        std::string_view schema) {
+    sqlite3* h = require_open();
     int sz = chunk_size;
     int rc = file_control(schema, FileControlOp::ChunkSize, &sz);
-    throw_on_error(rc, db_holder_.get());
+    throw_on_error(rc, h);
 }
 
-bool Database::file_control_persist_wal(std::optional<bool> enable,
-                                        std::string_view schema) {
-    int val = enable.has_value() ? (*enable ? 1 : 0) : -1;
-    int rc = file_control(schema, FileControlOp::PersistWal, &val);
-    throw_on_error(rc, db_holder_.get());
+bool Database::file_control_persist_wal(std::string_view schema) const {
+    sqlite3* h = require_open();
+    int val = -1;
+    std::string schema_str(schema);
+    const char* z_schema = schema.empty() ? nullptr : schema_str.c_str();
+    int rc = sqlite3_file_control(h, z_schema, SQLITE_FCNTL_PERSIST_WAL, &val);
+    throw_on_error(rc, h);
     return val != 0;
 }
 
-bool Database::file_control_powersafe_overwrite(std::optional<bool> enable,
-                                                std::string_view schema) {
-    int val = enable.has_value() ? (*enable ? 1 : 0) : -1;
+bool Database::file_control_set_persist_wal(bool enable,
+                                            std::string_view schema) {
+    sqlite3* h = require_open();
+    int val = enable ? 1 : 0;
+    int rc = file_control(schema, FileControlOp::PersistWal, &val);
+    throw_on_error(rc, h);
+    return val != 0;
+}
+
+bool Database::file_control_powersafe_overwrite(std::string_view schema) const {
+    sqlite3* h = require_open();
+    int val = -1;
+    std::string schema_str(schema);
+    const char* z_schema = schema.empty() ? nullptr : schema_str.c_str();
+    int rc = sqlite3_file_control(h, z_schema, SQLITE_FCNTL_POWERSAFE_OVERWRITE,
+                                  &val);
+    throw_on_error(rc, h);
+    return val != 0;
+}
+
+bool Database::file_control_set_powersafe_overwrite(bool enable,
+                                                    std::string_view schema) {
+    sqlite3* h = require_open();
+    int val = enable ? 1 : 0;
     int rc = file_control(schema, FileControlOp::PowerSafeOverwrite, &val);
-    throw_on_error(rc, db_holder_.get());
+    throw_on_error(rc, h);
     return val != 0;
 }
 
 bool Database::file_control_has_moved(std::string_view schema) const {
+    sqlite3* h = require_open();
     int moved = 0;
     std::string schema_str(schema);
     const char* z_schema = schema.empty() ? nullptr : schema_str.c_str();
-    int rc = sqlite3_file_control(const_cast<sqlite3*>(db_holder_.get()),
-                                  z_schema, SQLITE_FCNTL_HAS_MOVED, &moved);
+    int rc = sqlite3_file_control(h, z_schema, SQLITE_FCNTL_HAS_MOVED, &moved);
     if (rc == SQLITE_NOTFOUND) {
         return false;
     }
-    throw_on_error(rc, db_holder_.get());
+    throw_on_error(rc, h);
     return moved != 0;
 }
 
 uint32_t Database::file_control_data_version(std::string_view schema) const {
+    sqlite3* h = require_open();
     unsigned int ver = 0;
     std::string schema_str(schema);
     const char* z_schema = schema.empty() ? nullptr : schema_str.c_str();
-    int rc = sqlite3_file_control(const_cast<sqlite3*>(db_holder_.get()),
-                                  z_schema, SQLITE_FCNTL_DATA_VERSION, &ver);
-    throw_on_error(rc, db_holder_.get());
+    int rc = sqlite3_file_control(h, z_schema, SQLITE_FCNTL_DATA_VERSION, &ver);
+    throw_on_error(rc, h);
     return static_cast<uint32_t>(ver);
 }
 
-int64_t Database::file_control_mmap_size(int64_t size,
-                                         std::string_view schema) {
+int64_t Database::file_control_mmap_size(std::string_view schema) const {
+    sqlite3* h = require_open();
+    sqlite3_int64 sz = -1;
+    std::string schema_str(schema);
+    const char* z_schema = schema.empty() ? nullptr : schema_str.c_str();
+    int rc = sqlite3_file_control(h, z_schema, SQLITE_FCNTL_MMAP_SIZE, &sz);
+    throw_on_error(rc, h);
+    return static_cast<int64_t>(sz);
+}
+
+int64_t Database::file_control_set_mmap_size(int64_t size,
+                                             std::string_view schema) {
+    sqlite3* h = require_open();
+    if (size < 0) {
+        throw RangeError(ErrorCode::Range,
+                         "Database::file_control_set_mmap_size(): size must be "
+                         "non-negative");
+    }
     sqlite3_int64 sz = static_cast<sqlite3_int64>(size);
     int rc = file_control(schema, FileControlOp::MmapSize, &sz);
-    throw_on_error(rc, db_holder_.get());
+    throw_on_error(rc, h);
     return static_cast<int64_t>(sz);
 }
 
 int Database::file_control_lockstate(std::string_view schema) const {
+    sqlite3* h = require_open();
     int state = 0;
     std::string schema_str(schema);
     const char* z_schema = schema.empty() ? nullptr : schema_str.c_str();
-    int rc = sqlite3_file_control(const_cast<sqlite3*>(db_holder_.get()),
-                                  z_schema, SQLITE_FCNTL_LOCKSTATE, &state);
-    throw_on_error(rc, db_holder_.get());
+    int rc = sqlite3_file_control(h, z_schema, SQLITE_FCNTL_LOCKSTATE, &state);
+    throw_on_error(rc, h);
     return state;
 }
 
 int Database::file_control_last_errno(std::string_view schema) const {
+    sqlite3* h = require_open();
     int err = 0;
     std::string schema_str(schema);
     const char* z_schema = schema.empty() ? nullptr : schema_str.c_str();
-    int rc = sqlite3_file_control(const_cast<sqlite3*>(db_holder_.get()),
-                                  z_schema, SQLITE_FCNTL_LAST_ERRNO, &err);
-    throw_on_error(rc, db_holder_.get());
+    int rc = sqlite3_file_control(h, z_schema, SQLITE_FCNTL_LAST_ERRNO, &err);
+    throw_on_error(rc, h);
     return err;
 }
 
 sqlite3_file* Database::file_control_file_pointer(
     std::string_view schema) const {
+    sqlite3* h = require_open();
     sqlite3_file* ptr = nullptr;
     std::string schema_str(schema);
     const char* z_schema = schema.empty() ? nullptr : schema_str.c_str();
-    int rc = sqlite3_file_control(const_cast<sqlite3*>(db_holder_.get()),
-                                  z_schema, SQLITE_FCNTL_FILE_POINTER, &ptr);
+    int rc = sqlite3_file_control(h, z_schema, SQLITE_FCNTL_FILE_POINTER, &ptr);
     if (rc == SQLITE_NOTFOUND) {
         return nullptr;
     }
-    throw_on_error(rc, db_holder_.get());
+    throw_on_error(rc, h);
     return ptr;
 }
 
 sqlite3_vfs* Database::file_control_vfs_pointer(std::string_view schema) const {
+    sqlite3* h = require_open();
     sqlite3_vfs* ptr = nullptr;
     std::string schema_str(schema);
     const char* z_schema = schema.empty() ? nullptr : schema_str.c_str();
-    int rc = sqlite3_file_control(const_cast<sqlite3*>(db_holder_.get()),
-                                  z_schema, SQLITE_FCNTL_VFS_POINTER, &ptr);
+    int rc = sqlite3_file_control(h, z_schema, SQLITE_FCNTL_VFS_POINTER, &ptr);
     if (rc == SQLITE_NOTFOUND) {
         return nullptr;
     }
-    throw_on_error(rc, db_holder_.get());
+    throw_on_error(rc, h);
     return ptr;
 }
 
-int Database::file_control_reserve_bytes(int n, std::string_view schema) {
-    int val = n;
-    int rc = file_control(schema, FileControlOp::ReserveBytes, &val);
-    throw_on_error(rc, db_holder_.get());
+int Database::file_control_reserve_bytes(std::string_view schema) const {
+    sqlite3* h = require_open();
+    int val = -1;
+    std::string schema_str(schema);
+    const char* z_schema = schema.empty() ? nullptr : schema_str.c_str();
+    int rc =
+        sqlite3_file_control(h, z_schema, SQLITE_FCNTL_RESERVE_BYTES, &val);
+    throw_on_error(rc, h);
     return val;
 }
 
-int64_t Database::file_control_size_limit(int64_t limit,
-                                          std::string_view schema) {
-    sqlite3_int64 val = static_cast<sqlite3_int64>(limit);
-    int rc = file_control(schema, FileControlOp::SizeLimit, &val);
-    throw_on_error(rc, db_holder_.get());
+int Database::file_control_set_reserve_bytes(int n, std::string_view schema) {
+    sqlite3* h = require_open();
+    if (n < 0 || n > 255) {
+        throw RangeError(ErrorCode::Range,
+                         "Database::file_control_set_reserve_bytes(): value "
+                         "must be in [0, 255]");
+    }
+    int val = n;
+    int rc = file_control(schema, FileControlOp::ReserveBytes, &val);
+    throw_on_error(rc, h);
+    return val;
+}
+
+int64_t Database::file_control_size_limit(std::string_view schema) const {
+    sqlite3* h = require_open();
+    sqlite3_int64 val = -1;
+    std::string schema_str(schema);
+    const char* z_schema = schema.empty() ? nullptr : schema_str.c_str();
+    int rc = sqlite3_file_control(h, z_schema, SQLITE_FCNTL_SIZE_LIMIT, &val);
+    throw_on_error(rc, h);
     return static_cast<int64_t>(val);
 }
 
-int Database::file_control_lock_timeout(int timeout_ms,
-                                        std::string_view schema) {
-    int val = timeout_ms;
+int64_t Database::file_control_set_size_limit(int64_t limit,
+                                              std::string_view schema) {
+    sqlite3* h = require_open();
+    if (limit < 0) {
+        throw RangeError(ErrorCode::Range,
+                         "Database::file_control_set_size_limit(): limit must "
+                         "be non-negative");
+    }
+    sqlite3_int64 val = static_cast<sqlite3_int64>(limit);
+    int rc = file_control(schema, FileControlOp::SizeLimit, &val);
+    throw_on_error(rc, h);
+    return static_cast<int64_t>(val);
+}
+
+std::chrono::milliseconds Database::file_control_set_lock_timeout(
+    std::chrono::milliseconds timeout, std::string_view schema) {
+    sqlite3* h = require_open();
+    if (timeout.count() < 0) {
+        throw RangeError(ErrorCode::Range,
+                         "Database::file_control_set_lock_timeout(): timeout "
+                         "must be non-negative");
+    }
+    int val = clamp_ms_to_int(timeout);
     int rc = file_control(schema, FileControlOp::LockTimeout, &val);
-    throw_on_error(rc, db_holder_.get());
-    return val;
+    throw_on_error(rc, h);
+    return std::chrono::milliseconds{val};
 }
 
 void Database::file_control_reset_cache(std::string_view schema) {
+    sqlite3* h = require_open();
     int rc = file_control(schema, FileControlOp::ResetCache, nullptr);
-    throw_on_error(rc, db_holder_.get());
+    throw_on_error(rc, h);
 }
 
 void Database::overload_function(std::string_view name, int n_args) {
+    sqlite3* h = require_open();
     std::string name_str(name);
-    int rc =
-        sqlite3_overload_function(db_holder_.get(), name_str.c_str(), n_args);
-    throw_on_error(rc, db_holder_.get());
+    int rc = sqlite3_overload_function(h, name_str.c_str(), n_args);
+    throw_on_error(rc, h);
 }
 
 void Database::drop_modules() {
-    int rc = sqlite3_drop_modules(db_holder_.get(), nullptr);
-    throw_on_error(rc, db_holder_.get());
+    sqlite3* h = require_open();
+    int rc = sqlite3_drop_modules(h, nullptr);
+    throw_on_error(rc, h);
 }
 
 void Database::drop_modules(std::span<const std::string_view> keep) {
+    sqlite3* h = require_open();
     if (keep.empty()) {
         drop_modules();
         return;
@@ -1950,8 +2096,8 @@ void Database::drop_modules(std::span<const std::string_view> keep) {
         ptrs.push_back(storage.back().c_str());
     }
     ptrs.push_back(nullptr);
-    int rc = sqlite3_drop_modules(db_holder_.get(), ptrs.data());
-    throw_on_error(rc, db_holder_.get());
+    int rc = sqlite3_drop_modules(h, ptrs.data());
+    throw_on_error(rc, h);
 }
 
 // ============================================================================
@@ -2203,54 +2349,58 @@ void raw_func_destroy_shim(void* p) noexcept {
 
 void Database::create_function(std::string_view name, int n_args,
                                ScalarFunction fn, FunctionFlags flags) {
+    sqlite3* h = require_open();
     auto* ctx = new ScalarFunction(std::move(fn));
-    int rc = sqlite3_create_function_v2(
-        db_holder_.get(), std::string(name).c_str(), n_args, flags.raw(), ctx,
-        &scalar_func_shim, nullptr, nullptr, &func_destroy_shim);
-    throw_on_error(rc, db_holder_.get());
+    int rc = sqlite3_create_function_v2(h, std::string(name).c_str(), n_args,
+                                        flags.raw(), ctx, &scalar_func_shim,
+                                        nullptr, nullptr, &func_destroy_shim);
+    throw_on_error(rc, h);
 }
 
 void Database::create_raw_function(std::string_view name, int n_args,
                                    RawScalarFunction fn, FunctionFlags flags) {
+    sqlite3* h = require_open();
     auto* ctx = new RawScalarFunction(std::move(fn));
     int rc = sqlite3_create_function_v2(
-        db_holder_.get(), std::string(name).c_str(), n_args, flags.raw(), ctx,
+        h, std::string(name).c_str(), n_args, flags.raw(), ctx,
         &raw_scalar_func_shim, nullptr, nullptr, &raw_func_destroy_shim);
-    throw_on_error(rc, db_holder_.get());
+    throw_on_error(rc, h);
 }
 
 void Database::drop_function(std::string_view name, int n_args,
                              FunctionFlags flags) {
-    int rc = sqlite3_create_function_v2(
-        db_holder_.get(), std::string(name).c_str(), n_args, flags.raw(),
-        nullptr, nullptr, nullptr, nullptr, nullptr);
-    throw_on_error(rc, db_holder_.get());
+    sqlite3* h = require_open();
+    int rc = sqlite3_create_function_v2(h, std::string(name).c_str(), n_args,
+                                        flags.raw(), nullptr, nullptr, nullptr,
+                                        nullptr, nullptr);
+    throw_on_error(rc, h);
 }
 
 void Database::create_aggregate(
     std::string_view name, int n_args,
     std::function<std::unique_ptr<AggregateFunction>()> factory,
     FunctionFlags flags) {
+    sqlite3* h = require_open();
     auto* ctx = new std::function<std::unique_ptr<AggregateFunction>()>(
         std::move(factory));
     int rc = sqlite3_create_function_v2(
-        db_holder_.get(), std::string(name).c_str(), n_args, flags.raw(), ctx,
-        nullptr, &aggregate_step_shim, &aggregate_final_shim,
-        &aggregate_destroy_shim);
-    throw_on_error(rc, db_holder_.get());
+        h, std::string(name).c_str(), n_args, flags.raw(), ctx, nullptr,
+        &aggregate_step_shim, &aggregate_final_shim, &aggregate_destroy_shim);
+    throw_on_error(rc, h);
 }
 
 void Database::create_window_function(
     std::string_view name, int n_args,
     std::function<std::unique_ptr<WindowFunction>()> factory,
     FunctionFlags flags) {
+    sqlite3* h = require_open();
     auto* ctx = new std::function<std::unique_ptr<WindowFunction>()>(
         std::move(factory));
     int rc = sqlite3_create_window_function(
-        db_holder_.get(), std::string(name).c_str(), n_args, flags.raw(), ctx,
+        h, std::string(name).c_str(), n_args, flags.raw(), ctx,
         &window_step_shim, &window_final_shim, &window_value_shim,
         &window_inverse_shim, &window_destroy_shim);
-    throw_on_error(rc, db_holder_.get());
+    throw_on_error(rc, h);
 }
 
 // Forward-declared — implemented in virtual_table.cpp

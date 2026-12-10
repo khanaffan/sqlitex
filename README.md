@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg" />
-    <img alt="sqlitex — C++23 wrapper for SQLite 3.54.1 and CloudSQLite" src="docs/assets/logo-light.svg" width="400" />
+    <img alt="sqlitex — C++23 wrapper for SQLite 3.55.0 and CloudSQLite" src="docs/assets/logo-light.svg" width="400" />
   </picture>
 </p>
 
@@ -10,11 +10,11 @@
   <a href="https://github.com/khanaffan/sqlitex/actions/workflows/ci.yml"><img src="https://github.com/khanaffan/sqlitex/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/khanaffan/sqlitex/releases"><img src="https://img.shields.io/github/v/release/khanaffan/sqlitex?sort=semver" alt="Release" /></a>
   <a href="https://en.cppreference.com/w/cpp/23"><img src="https://img.shields.io/badge/C%2B%2B-23-blue.svg" alt="C++23" /></a>
-  <a href="https://sqlite.org/"><img src="https://img.shields.io/badge/SQLite-3.54.1-003B57.svg" alt="SQLite 3.54.1" /></a>
+  <a href="https://sqlite.org/"><img src="https://img.shields.io/badge/SQLite-3.55.0-003B57.svg" alt="SQLite 3.55.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
-A modern **C++23** RAII wrapper for **SQLite 3.54.1** and **CloudSQLite (bcVFS)**,
+A modern **C++23** RAII wrapper for **SQLite 3.55.0** and **CloudSQLite (bcVFS)**,
 with full coverage of the modern UTF-8 SQLite public API, the Session extension,
 built-in extensions (FTS5, R-Tree, CArray), scoped authorization policies, and
 cloud-backed storage.
@@ -28,7 +28,7 @@ cloud-backed storage.
   entry points (`try_open`, `try_prepare`, `try_step`), `std::filesystem::path`
   overloads, `std::chrono` timeouts, `std::unique_ptr<T>` ownership transfers,
   `<=>` comparisons, and `std::format` specializations.
-- **Bundled SQLite 3.54.1** — compiled from source as part of the library with
+- **Bundled SQLite 3.55.0** — compiled from source as part of the library with
   Session, Preupdate Hook, FTS5, R-Tree, JSON1, CArray, Snapshot, Scanstatus,
   Normalize, Column Metadata, DBSTAT, Unlock Notify, and Setlk Timeout enabled.
 - **Clean Public Headers** — no public header includes `<sqlite3.h>`; forward
@@ -248,6 +248,7 @@ include/sqlitex/
   format.h               std::formatter specializations for enums & Value
   error.h                ErrorCode enum, Expected<T> alias & typed exceptions
   sqlite.h               Global SQLite runtime, config, memory, VFS, URI & keywords
+  test_control.h         Opt-in sqlitex::test_control helpers (not in sqlitex.h)
   value.h                Owned Value & non-owning ValueRef
   database.h             Database, Transaction, Savepoint, hooks, WAL, serialize
   statement.h            Prepared Statement, RowRange/TypedRowRange, scanstatus
@@ -276,8 +277,8 @@ cmake/                   CMake package config template (sqlitexConfig.cmake.in)
 docs/assets/             README logo SVGs (light and dark mode)
 ports/sqlitex/           vcpkg overlay port (vcpkg.json, portfile.cmake, usage)
 third_party/
-  sqlite3/               SQLite 3.54.1 amalgamation
-  bcvfs/                 CloudSQLite sources (check-in 843dff88c1 + local fixes)
+  sqlite3/               SQLite 3.55.0 amalgamation
+  bcvfs/                 CloudSQLite sources (check-in 997acb171b + local fixes)
 tests/                   Google Test suite
 examples/                Standalone example programs
 CMakePresets.json        Standard CMake configure/build/test presets
@@ -355,12 +356,12 @@ Additional `Database` capabilities:
 - **Collations & extensions**: `create_collation()`, `drop_collation()`,
   `set_collation_needed()`, `enable_load_extension()`, `load_extension()`.
 - **Config, limits & introspection**: `db_config()`, `db_config_get()`,
-  `set_main_db_name()`, `set_lookaside()`, `set_fp_digits()`, `limit()`,
+  `set_main_db_name()`, `set_lookaside()`, `limit()`, `set_limit()`,
   `db_status()`, `txn_state()`, `db_readonly()`, `db_filename()`, `db_name()`,
   `db_names()`, `table_column_metadata()`, `table_exists()`, `set_clientdata()`
   (with typed `std::unique_ptr<T>` ownership), `get_clientdata_as<T>()`,
   `db_cacheflush()`, `db_release_memory()`, `next_stmt()`,
-  `active_statements()`, `file_control()`, `interrupt()`, `error_offset()`,
+  `active_statements()`, `file_control_*()`, `interrupt()`, `error_offset()`,
   `system_errno()`.
 
 ### Statement Cache (`statement_cache.h`)
@@ -445,7 +446,8 @@ Free functions in `namespace sqlitex` wrap process-wide SQLite APIs:
   `config_sorterref_size()`, `config_memdb_maxsize()`,
   `config_rowid_in_view()`, `config_pcache_hdrsz()`, `config_log()`.
 - Memory & status: `memory_used()`, `memory_highwater()`, `soft_heap_limit()`,
-  `hard_heap_limit()`, `release_memory()`, `status(StatusOp)`.
+  `set_soft_heap_limit()`, `hard_heap_limit()`, `set_hard_heap_limit()`,
+  `release_memory()`, `status(StatusOp)`.
 - SQL & keywords: `complete()`, `incomplete()`, `keyword_count()`,
   `keyword_name()`, `keyword_check()`.
 - URI & filenames: RAII `UriFilename`, `uri_parameter()`, `uri_boolean()`,
@@ -576,7 +578,8 @@ Constraints and hardening:
 - `allow_only({actions...})`: denies unlisted actions; repeated calls intersect.
 - Hardening (innermost guard only, restored LIFO): `defensive()`,
   `trusted_schema()`, `triggers_enabled()`, `views_enabled()`,
-  `attach_create()`, `attach_write()`, `max_attached()`.
+  `attach_create()`, `attach_write()`, `max_attached()`, `max_ctes()`,
+  `limit(LimitCategory, int)`.
 
 Semantics and limits:
 - Nested guards replace the outer policy until they end; hardening settings are
@@ -604,7 +607,7 @@ Semantics and limits:
 ### CloudSQLite / bcVFS
 
 Bundled from the [SQLite CloudSQLite](https://sqlite.org/cloudsqlite/)
-repository (check-in `843dff88c1`, with local portability and synchronous
+repository (check-in `997acb171b`, with local portability and synchronous
 dispatch fixes).
 
 #### Block Cache VFS & Prefetch (`bcvfs.h`, `prefetch.h`)

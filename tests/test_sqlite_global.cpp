@@ -17,8 +17,8 @@ namespace sqlitex {
 namespace {
 
 TEST(SqliteGlobalTest, VersionAndCompileOptions) {
-    EXPECT_EQ(libversion_number(), 3054001);
-    EXPECT_EQ(libversion(), "3.54.1");
+    EXPECT_EQ(libversion_number(), 3055000);
+    EXPECT_EQ(libversion(), "3.55.0");
     EXPECT_FALSE(sourceid().empty());
     EXPECT_NE(threadsafe(), ThreadingMode::SingleThread);
 
@@ -62,14 +62,17 @@ TEST(SqliteGlobalTest, MemoryAndStatus) {
     EXPECT_GT(st.current, 0);
     EXPECT_GE(st.highwater, st.current);
 
-    int64_t prev_soft = soft_heap_limit(-1);
+    int64_t prev_soft = soft_heap_limit();
     EXPECT_GE(prev_soft, 0);
-    int64_t set_prev = soft_heap_limit(64LL * 1024 * 1024);
+    int64_t set_prev = set_soft_heap_limit(64LL * 1024 * 1024);
     EXPECT_EQ(set_prev, prev_soft);
-    EXPECT_EQ(soft_heap_limit(prev_soft), 64LL * 1024 * 1024);
+    EXPECT_EQ(soft_heap_limit(), 64LL * 1024 * 1024);
+    EXPECT_EQ(set_soft_heap_limit(prev_soft), 64LL * 1024 * 1024);
+    EXPECT_THROW((void)set_soft_heap_limit(-1), RangeError);
 
-    int64_t prev_hard = hard_heap_limit(-1);
+    int64_t prev_hard = hard_heap_limit();
     EXPECT_GE(prev_hard, 0);
+    EXPECT_THROW((void)set_hard_heap_limit(-1), RangeError);
 
     EXPECT_GE(release_memory(1024), 0);
 }
@@ -160,13 +163,26 @@ TEST(SqliteGlobalTest, VfsFindAndAutoExtension) {
 TEST(SqliteGlobalTest, LogAndRowidInViewQuery) {
     // sqlite3_config(ROWID_IN_VIEW) requires SQLite to be uninitialized; shut
     // down first so the test works both under CTest and single-process runs.
+    std::string logged;
+    int logged_code = -1;
     shutdown();
-    int val = config_rowid_in_view(-1);
-    EXPECT_GE(val, 0);
+    (void)config_rowid_in_view();
+    config_log([&](int errcode, std::string_view msg) {
+        logged_code = errcode;
+        logged.assign(msg);
+    });
     initialize();
 
-    // Calling log() is always safe (no-op if no logger installed)
-    EXPECT_NO_THROW(log(0, "sqlitex test log message"));
+    // Non-NUL-terminated string_view slice must log only the slice bytes.
+    std::string backing = "PREFIX_slice_msg_SUFFIX";
+    std::string_view slice(backing.data() + 7, 9);
+    EXPECT_NO_THROW(log(42, slice));
+    EXPECT_EQ(logged_code, 42);
+    EXPECT_EQ(logged, "slice_msg");
+
+    shutdown();
+    config_log({});
+    initialize();
 }
 
 } // namespace

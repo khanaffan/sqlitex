@@ -716,24 +716,35 @@ ScopedPolicy& ScopedPolicy::attach_write(bool on) {
     return set_db_config(SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE, on);
 }
 
-ScopedPolicy& ScopedPolicy::max_attached(int n) {
-    if (n < 0) {
-        misuse("max_attached requires a non-negative limit");
+ScopedPolicy& ScopedPolicy::limit(LimitCategory category, int value) {
+    if (value < 0) {
+        misuse("ScopedPolicy::limit requires a non-negative limit");
     }
     require_active();
+    int const id = std::to_underlying(category);
     sqlite3* h = db_->handle();
-    bool const first =
-        std::none_of(saved_.begin(), saved_.end(), [](const SavedSetting& s) {
-            return s.is_limit && s.id == SQLITE_LIMIT_ATTACHED;
-        });
+    bool const first = std::none_of(
+        saved_.begin(), saved_.end(),
+        [id](const SavedSetting& s) { return s.is_limit && s.id == id; });
     if (first) {
         saved_.reserve(saved_.size() + 1);
     }
-    int const previous = sqlite3_limit(h, SQLITE_LIMIT_ATTACHED, n);
+    int const previous = sqlite3_limit(h, id, value);
+    if (previous < 0) {
+        misuse("ScopedPolicy::limit received an invalid LimitCategory");
+    }
     if (first) {
-        saved_.push_back({true, SQLITE_LIMIT_ATTACHED, previous});
+        saved_.push_back({true, id, previous});
     }
     return *this;
+}
+
+ScopedPolicy& ScopedPolicy::max_attached(int n) {
+    return limit(LimitCategory::Attached, n);
+}
+
+ScopedPolicy& ScopedPolicy::max_ctes(int n) {
+    return limit(LimitCategory::Ctes, n);
 }
 
 } // namespace sqlitex

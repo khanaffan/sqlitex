@@ -1,4 +1,5 @@
 #include <sqlitex/sqlitex.h>
+#include <sqlitex/test_control.h>
 
 #include <sqlite3.h>
 
@@ -66,7 +67,7 @@ TEST(SubsystemsTest, SqliteStrOperationsAndFormatting) {
 
     // Database-scoped SqliteStr respects SQLITE_LIMIT_LENGTH
     Database db(":memory:");
-    (void)db.limit(LimitCategory::Length, 16);
+    (void)db.set_limit(LimitCategory::Length, 16);
     SqliteStr bounded(db);
     bounded.append("0123456789ABCDEF");
     EXPECT_EQ(bounded.errcode(), ErrorCode::Ok);
@@ -170,11 +171,19 @@ TEST(SubsystemsTest, SqliteMallocAndSqliteBuffer) {
 // ============================================================================
 
 TEST(SubsystemsTest, GlobalStringMatchersPrngSleepIncompleteAndTestControl) {
-    // stricmp / strnicmp
+    // stricmp / strnicmp (zero-alloc, slice-safe, embedded-NUL-safe)
     EXPECT_EQ(stricmp("Hello", "hElLo"), 0);
     EXPECT_LT(stricmp("abc", "abd"), 0);
     EXPECT_EQ(strnicmp("SQLite3", "sqlite9", 6), 0);
     EXPECT_NE(strnicmp("SQLite3", "sqlite9", 7), 0);
+    EXPECT_EQ(strnicmp("different", "strings", 0), 0);
+    std::string_view slice_a = std::string_view("prefixABCtail").substr(6, 3);
+    std::string_view slice_b = std::string_view("xxxabcYYY").substr(3, 3);
+    EXPECT_EQ(stricmp(slice_a, slice_b), 0);
+    std::string_view with_nul("ab\0c", 4);
+    std::string_view without_nul("ab", 2);
+    EXPECT_GT(stricmp(with_nul, without_nul), 0);
+    EXPECT_LT(stricmp(without_nul, with_nul), 0);
 
     // strglob / strlike
     EXPECT_TRUE(strglob("*.db", "main.db"));
@@ -193,8 +202,46 @@ TEST(SubsystemsTest, GlobalStringMatchersPrngSleepIncompleteAndTestControl) {
     std::array<std::byte, 16> raw_rnd{};
     randomness(raw_rnd);
 
-    // sleep
-    EXPECT_GE(sleep(std::chrono::milliseconds{1}), 0);
+    // sleep (normal + overflow/negative clamping via spy VFS)
+    EXPECT_GE(sleep(std::chrono::milliseconds{1}),
+              std::chrono::milliseconds{0});
+    {
+        struct SleepSpyVfs : Vfs {
+            int last_us = -1;
+            std::unique_ptr<VfsFile> open(sqlite3_filename, VfsOpenFlags,
+                                          VfsOpenFlags&) override {
+                return nullptr;
+            }
+            int delete_file(std::string_view, bool) override {
+                return SQLITE_OK;
+            }
+            int access(std::string_view, AccessFlag, bool& out) override {
+                out = false;
+                return SQLITE_OK;
+            }
+            int full_pathname(std::string_view n, std::string& out) override {
+                out.assign(n);
+                return SQLITE_OK;
+            }
+            int sleep(int microseconds) override {
+                last_us = microseconds;
+                return microseconds;
+            }
+        };
+
+        auto spy = std::make_unique<SleepSpyVfs>();
+        auto* spy_ptr = spy.get();
+        VfsRegistration spy_reg("sqlitex_sleep_spy_vfs", std::move(spy),
+                                /*make_default=*/true);
+
+        EXPECT_EQ(sleep(std::chrono::milliseconds{-50}),
+                  std::chrono::milliseconds{0});
+        EXPECT_EQ(spy_ptr->last_us, 0);
+
+        EXPECT_EQ(sleep(std::chrono::hours{1'000'000}),
+                  std::chrono::milliseconds{2'147'483});
+        EXPECT_EQ(spy_ptr->last_us, 2'147'483'000);
+    }
 
     // incomplete_status
     auto complete_st = incomplete_status("SELECT 1;");
@@ -213,25 +260,80 @@ TEST(SubsystemsTest, GlobalStringMatchersPrngSleepIncompleteAndTestControl) {
     EXPECT_TRUE(static_cast<bool>(unclosed_quote));
     EXPECT_EQ(unclosed_quote.unmatched_delimiter(), '\'');
 
-    // test_control helpers
-    EXPECT_GT(test_control_byteorder(), 0);
-    EXPECT_TRUE(test_control_isinit());
-    EXPECT_GT(test_control_pending_byte(0), 0U);
+    // opt-in sqlitex::test_control helpers
+    EXPECT_GT(test_control::byteorder(), 0);
+    EXPECT_TRUE(test_control::is_initialized());
+    EXPECT_GT(test_control::pending_byte(), 0U);
+    EXPECT_THROW((void)test_control::set_pending_byte(0U), RangeError);
 
     Database db(":memory:");
-    uint32_t orig_opt = test_control_get_optimizations(db);
-    test_control_optimizations(db, 0x01U);
-    EXPECT_EQ(test_control_get_optimizations(db) & 0x01U, 0x01U);
-    test_control_optimizations(db, orig_opt);
+    const Database& const_db = db;
+    uint64_t orig_opt = test_control::optimizations(const_db);
+    constexpr uint64_t test_mask = uint64_t{0x01U} | (uint64_t{1U} << 32);
+    test_control::set_optimizations(db, test_mask);
+    EXPECT_EQ(test_control::optimizations(const_db) & test_mask, test_mask);
+    test_control::set_optimizations(db, orig_opt);
 
     // PRNG save/seed/restore
-    test_control_prng_save();
-    test_control_prng_seed(12345, &db);
+    test_control::prng_save();
+    test_control::prng_seed(const_db, 12345);
     auto seq1 = random_bytes(16);
-    test_control_prng_seed(12345, &db);
+    test_control::prng_seed(const_db, 12345);
     auto seq2 = random_bytes(16);
-    test_control_prng_restore();
+    test_control::prng_restore();
     EXPECT_EQ(seq1, seq2);
+
+    // FP digits test control (SQLite 3.55.0 replacement for DBCONFIG_FP_DIGITS)
+    int orig_fp = test_control::fp_digits(const_db);
+    EXPECT_GE(orig_fp, 4);
+    EXPECT_EQ(test_control::set_fp_digits(db, 6), 6);
+    EXPECT_EQ(test_control::fp_digits(const_db), 6);
+    EXPECT_EQ(test_control::set_fp_digits(db, orig_fp), orig_fp);
+    EXPECT_THROW((void)test_control::set_fp_digits(db, 3), RangeError);
+    EXPECT_THROW((void)test_control::set_fp_digits(db, 24), RangeError);
+
+    // Expire prepared statements test control (SQLite 3.55.0)
+    db.execute("CREATE TABLE tc_exp(v INT); INSERT INTO tc_exp VALUES (7);");
+    {
+        auto stmt = db.prepare("SELECT v FROM tc_exp;");
+        ASSERT_TRUE(stmt.step());
+        EXPECT_EQ(stmt.column_int64(0), 7);
+        stmt.reset();
+        EXPECT_EQ(stmt.status(StmtStatusOp::Reprepare), 0);
+        test_control::expire_stmts(db);
+        ASSERT_TRUE(stmt.step());
+        EXPECT_EQ(stmt.column_int64(0), 7);
+        EXPECT_GE(stmt.status(StmtStatusOp::Reprepare), 1);
+
+        stmt.reset();
+        int before = stmt.status(StmtStatusOp::Reprepare);
+        test_control::expire_stmts(db, "main");
+        ASSERT_TRUE(stmt.step());
+        EXPECT_GT(stmt.status(StmtStatusOp::Reprepare), before);
+    }
+    EXPECT_THROW(test_control::expire_stmts(db, -1), RangeError);
+    EXPECT_THROW(test_control::expire_stmts(db, 99), RangeError);
+    EXPECT_THROW(test_control::expire_stmts(db, "no_such_schema"), RangeError);
+
+    // Imposter validation
+    EXPECT_NO_THROW(
+        test_control::imposter(db, "main", test_control::ImposterMode::Off, 0));
+    EXPECT_THROW(test_control::imposter(db, "no_such_schema",
+                                        test_control::ImposterMode::Off, 0),
+                 RangeError);
+
+    // Closed-database guard on all database test-control helpers
+    Database closed_db;
+    EXPECT_THROW(test_control::set_optimizations(closed_db, 0), MisuseError);
+    EXPECT_THROW((void)test_control::optimizations(closed_db), MisuseError);
+    EXPECT_THROW(test_control::prng_seed(closed_db, 1), MisuseError);
+    EXPECT_THROW(test_control::imposter(closed_db, "main",
+                                        test_control::ImposterMode::Off, 0),
+                 MisuseError);
+    EXPECT_THROW(test_control::expire_stmts(closed_db), MisuseError);
+    EXPECT_THROW(test_control::expire_stmts(closed_db, "main"), MisuseError);
+    EXPECT_THROW((void)test_control::fp_digits(closed_db), MisuseError);
+    EXPECT_THROW((void)test_control::set_fp_digits(closed_db, 6), MisuseError);
 
     // PageCacheSlot sanity
     PageCacheSlot slot{};
@@ -498,6 +600,56 @@ TEST(SubsystemsTest, CustomVfsLifetimePinningAndDlFallback) {
         db_uri.reset();
         EXPECT_TRUE(*destroyed);
     }
+}
+
+TEST(SubsystemsTest, VfsDeleteShimEnforcesSqliteIoErrContract) {
+    struct DeleteRcVfs : Vfs {
+        std::unique_ptr<VfsFile> open(sqlite3_filename, VfsOpenFlags,
+                                      VfsOpenFlags&) override {
+            return nullptr;
+        }
+        int delete_file(std::string_view name, bool) override {
+            if (name == "ok") {
+                return SQLITE_OK;
+            }
+            if (name == "noent") {
+                return SQLITE_IOERR_DELETE_NOENT;
+            }
+            if (name == "bad_rc") {
+                return SQLITE_PERM;
+            }
+            if (name == "throw_ioerr") {
+                throw Error(ExtendedErrorCode::IoErrDeleteNoEnt, "missing");
+            }
+            if (name == "throw_perm") {
+                throw Error(ErrorCode::Perm, "denied");
+            }
+            if (name == "throw_oom") {
+                throw std::bad_alloc();
+            }
+            return SQLITE_ERROR;
+        }
+        int access(std::string_view, AccessFlag, bool& out) override {
+            out = false;
+            return SQLITE_OK;
+        }
+        int full_pathname(std::string_view n, std::string& out) override {
+            out.assign(n);
+            return SQLITE_OK;
+        }
+    };
+
+    VfsRegistration reg("sqlitex_delete_rc_vfs",
+                        std::make_unique<DeleteRcVfs>());
+    VfsRef ref = VfsRef::find("sqlitex_delete_rc_vfs");
+    ASSERT_TRUE(static_cast<bool>(ref));
+
+    EXPECT_EQ(ref.delete_file("ok"), SQLITE_OK);
+    EXPECT_EQ(ref.delete_file("noent"), SQLITE_IOERR_DELETE_NOENT);
+    EXPECT_EQ(ref.delete_file("bad_rc"), SQLITE_IOERR_DELETE);
+    EXPECT_EQ(ref.delete_file("throw_ioerr"), SQLITE_IOERR_DELETE_NOENT);
+    EXPECT_EQ(ref.delete_file("throw_perm"), SQLITE_IOERR_DELETE);
+    EXPECT_EQ(ref.delete_file("throw_oom"), SQLITE_IOERR_NOMEM);
 }
 
 TEST(SubsystemsTest, ConfigRawClearsCppProviderPointers) {

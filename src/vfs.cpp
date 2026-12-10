@@ -442,6 +442,16 @@ int vfs_open_shim(sqlite3_vfs* raw_vfs, sqlite3_filename name,
     }
 }
 
+int normalize_delete_rc(int rc) noexcept {
+    if (rc == SQLITE_OK || (rc & 0xFF) == SQLITE_IOERR) {
+        return rc;
+    }
+    if ((rc & 0xFF) == SQLITE_NOMEM) {
+        return SQLITE_IOERR_NOMEM;
+    }
+    return SQLITE_IOERR_DELETE;
+}
+
 int vfs_delete_shim(sqlite3_vfs* raw_vfs, const char* name,
                     int sync_dir) noexcept {
     auto* vfs = vfs_from_raw(raw_vfs);
@@ -449,10 +459,11 @@ int vfs_delete_shim(sqlite3_vfs* raw_vfs, const char* name,
         return SQLITE_IOERR_DELETE;
     }
     try {
-        return vfs->delete_file(
+        int const rc = vfs->delete_file(
             name ? std::string_view(name) : std::string_view{}, sync_dir != 0);
+        return normalize_delete_rc(rc);
     } catch (...) {
-        return translate_exception(SQLITE_IOERR_DELETE);
+        return normalize_delete_rc(translate_exception(SQLITE_IOERR_DELETE));
     }
 }
 

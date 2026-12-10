@@ -6,7 +6,7 @@ components:
 
 ## Bundled in This Repository
 
-### SQLite (3.54.1)
+### SQLite (3.55.0)
 
 - **Location:** `third_party/sqlite3/`
 - **Upstream:** <https://sqlite.org/>
@@ -18,14 +18,14 @@ the public domain by its authors.
 ### CloudSQLite / Block Cache VFS (bcVFS)
 
 - **Location:** `third_party/bcvfs/`
-- **Upstream:** <https://sqlite.org/cloudsqlite/> (check-in `843dff88c1`)
+- **Upstream:** <https://sqlite.org/cloudsqlite/> (check-in `997acb171b`)
 - **License:** Public Domain (maintained by the SQLite developers alongside
   SQLite; upstream `COPYING` is empty and no restrictive copyright notice is
   attached)
 
 Local modifications applied to the bundled bcVFS sources:
-- MSVC and OpenSSL 1.1 / 3.x portability fixes (`bcv_int.h`, `bcvmodule.c`,
-  `bcvutil.c`, `blockcachevfs.c`).
+- MSVC and OpenSSL 1.1 / 3.x portability fixes (`blockcachevfsd.c`,
+  `simplexml.c`).
 - Re-entrancy safety fixes in `bcvfsUploadOneBlockTry` and `bcvfsPrefetchRun`
   (`blockcachevfs.c`) for custom `BcvContainer` storage modules that complete
   jobs synchronously without queuing HTTP requests.

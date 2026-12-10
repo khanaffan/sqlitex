@@ -158,6 +158,8 @@ enum class DbConfig : int {
     EnableAttachCreate = SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE,
     EnableAttachWrite = SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE,
     EnableComments = SQLITE_DBCONFIG_ENABLE_COMMENTS,
+    /// Only available when SQLite is compiled with SQLITE_DEBUG.
+    VdbeTrace = SQLITE_DBCONFIG_VDBE_TRACE,
 };
 
 enum class LimitCategory : int {
@@ -176,6 +178,7 @@ enum class LimitCategory : int {
     Schema = SQLITE_LIMIT_SCHEMA,
     TriggerSteps = SQLITE_LIMIT_TRIGGER_STEPS,
     ParserDepth = SQLITE_LIMIT_PARSER_DEPTH,
+    Ctes = SQLITE_LIMIT_CTES,
 };
 
 enum class SetlkFlag : int {
@@ -924,14 +927,13 @@ class SQLITEX_EXPORT Database {
     /// (SQLITE_DBCONFIG_LOOKASIDE).
     void set_lookaside(void* buf, int slot_size, int slot_count);
 
-    /// Configure floating-point formatting digits (3..23) or pass 0 to query
-    /// (SQLITE_DBCONFIG_FP_DIGITS).
-    int set_fp_digits(int digits);
-    [[nodiscard]] int fp_digits() const;
+    /// Query a per-connection runtime limit without modifying it
+    /// (sqlite3_limit with -1).
+    [[nodiscard]] int limit(LimitCategory id) const;
 
-    /// Query or change a per-connection runtime limit (sqlite3_limit).
-    /// Pass new_val < 0 to query without modifying. Returns the previous limit.
-    int limit(LimitCategory id, int new_val = -1);
+    /// Set a per-connection runtime limit (sqlite3_limit).
+    /// Returns the previous limit. Throws RangeError if new_val < 0.
+    int set_limit(LimitCategory id, int new_val);
 
     /// Query per-connection status metrics (sqlite3_db_status64).
     [[nodiscard]] DbStatusResult db_status(DbStatusOp op,
@@ -968,12 +970,11 @@ class SQLITEX_EXPORT Database {
 
     /// Query current transaction state (sqlite3_txn_state).
     /// Pass empty `schema` to query the highest state across all schemas.
-    [[nodiscard]] TxnState txn_state(
-        std::string_view schema = {}) const noexcept;
+    [[nodiscard]] TxnState txn_state(std::string_view schema = {}) const;
 
     /// Query read-only status of a schema (sqlite3_db_readonly).
     [[nodiscard]] DbReadOnlyState db_readonly(
-        std::string_view schema = "main") const noexcept;
+        std::string_view schema = "main") const;
 
     /// Retrieve the connection's internal recursive mutex (`sqlite3_db_mutex`).
     /// May be null if SQLite is configured in single-thread or multi-thread
@@ -983,8 +984,7 @@ class SQLITEX_EXPORT Database {
     /// Acquire an RAII lock on the connection's internal mutex
     /// (`sqlite3_db_mutex`).
     [[nodiscard]] MutexLock lock() const noexcept;
-    [[nodiscard]] bool is_readonly(
-        std::string_view schema = "main") const noexcept;
+    [[nodiscard]] bool is_readonly(std::string_view schema = "main") const;
 
     /// Get the filename for an attached database.
     [[nodiscard]] std::string_view db_filename(
@@ -1029,11 +1029,11 @@ class SQLITEX_EXPORT Database {
         set_clientdata(name, data.release(), &detail::delete_typed<T>);
     }
 
-    [[nodiscard]] void* get_clientdata(std::string_view name) const noexcept;
+    [[nodiscard]] void* get_clientdata(std::string_view name) const;
 
     /// Type-safe client data retrieval.
     template <typename T>
-    [[nodiscard]] T* get_clientdata_as(std::string_view name) const noexcept {
+    [[nodiscard]] T* get_clientdata_as(std::string_view name) const {
         return static_cast<T*>(get_clientdata(name));
     }
 
@@ -1049,11 +1049,13 @@ class SQLITEX_EXPORT Database {
     void file_control_chunk_size(int chunk_size,
                                  std::string_view schema = "main");
     [[nodiscard]] bool file_control_persist_wal(
-        std::optional<bool> enable = std::nullopt,
-        std::string_view schema = "main");
+        std::string_view schema = "main") const;
+    bool file_control_set_persist_wal(bool enable,
+                                      std::string_view schema = "main");
     [[nodiscard]] bool file_control_powersafe_overwrite(
-        std::optional<bool> enable = std::nullopt,
-        std::string_view schema = "main");
+        std::string_view schema = "main") const;
+    bool file_control_set_powersafe_overwrite(bool enable,
+                                              std::string_view schema = "main");
     /// Report whether the database file moved. Returns false when the active
     /// VFS does not implement SQLITE_FCNTL_HAS_MOVED.
     [[nodiscard]] bool file_control_has_moved(
@@ -1061,7 +1063,9 @@ class SQLITEX_EXPORT Database {
     [[nodiscard]] uint32_t file_control_data_version(
         std::string_view schema = "main") const;
     [[nodiscard]] int64_t file_control_mmap_size(
-        int64_t size = -1, std::string_view schema = "main");
+        std::string_view schema = "main") const;
+    int64_t file_control_set_mmap_size(int64_t size,
+                                       std::string_view schema = "main");
     [[nodiscard]] int file_control_lockstate(
         std::string_view schema = "main") const;
     [[nodiscard]] int file_control_last_errno(
@@ -1071,14 +1075,22 @@ class SQLITEX_EXPORT Database {
     [[nodiscard]] sqlite3_vfs* file_control_vfs_pointer(
         std::string_view schema = "main") const;
     [[nodiscard]] int file_control_reserve_bytes(
-        int n = -1, std::string_view schema = "main");
+        std::string_view schema = "main") const;
+    int file_control_set_reserve_bytes(int n, std::string_view schema = "main");
     [[nodiscard]] int64_t file_control_size_limit(
-        int64_t limit = -1, std::string_view schema = "main");
-    [[nodiscard]] int file_control_lock_timeout(
-        int timeout_ms = -1, std::string_view schema = "main");
+        std::string_view schema = "main") const;
+    int64_t file_control_set_size_limit(int64_t limit,
+                                        std::string_view schema = "main");
+    /// Sets the OS-level blocking lock timeout (SQLITE_FCNTL_LOCK_TIMEOUT) and
+    /// returns the previous timeout. Requires `timeout >= 0ms` (throws
+    /// `RangeError` otherwise; durations above `INT_MAX` ms saturate). SQLite
+    /// provides no non-mutating query mode for this file control.
+    std::chrono::milliseconds file_control_set_lock_timeout(
+        std::chrono::milliseconds timeout, std::string_view schema = "main");
     void file_control_reset_cache(std::string_view schema = "main");
 
     private:
+    sqlite3* require_open() const;
     struct HookState;
     struct SQLITEX_EXPORT HookStateDeleter {
         void operator()(HookState* p) noexcept;

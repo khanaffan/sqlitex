@@ -16,21 +16,6 @@ struct sqlite3_bcv;
 
 namespace sqlitex {
 
-// ============================================================================
-// BcvConfigOp — configuration keys for sqlite3_bcv_config()
-// ============================================================================
-
-enum class BcvConfigOp : int {
-    Verbose = 1,     // SQLITE_BCVCONFIG_VERBOSE
-    Progress = 2,    // SQLITE_BCVCONFIG_PROGRESS
-    Log = 3,         // SQLITE_BCVCONFIG_LOG
-    NRequest = 4,    // SQLITE_BCVCONFIG_NREQUEST
-    LogLevel = 5,    // SQLITE_BCVCONFIG_LOGLEVEL
-    TestNoKv = 6,    // SQLITE_BCVCONFIG_TESTNOKV
-    HttpTimeout = 7, // SQLITE_BCVCONFIG_HTTPTIMEOUT
-    FindOrphans = 8, // SQLITE_BCVCONFIG_FINDORPHANS
-};
-
 /// Progress callback invoked during upload/download/cleanup.
 /// Return 0 (SQLITE_OK) to continue, SQLITE_DONE (101) during cleanup to
 /// finish early and publish the manifest, or any other non-zero code to abort.

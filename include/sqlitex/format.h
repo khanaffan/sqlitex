@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sqlitex/backup.h"
+#include "sqlitex/bcvfs.h"
 #include "sqlitex/database.h"
 #include "sqlitex/error.h"
 #include "sqlitex/sqlite.h"
@@ -347,6 +348,108 @@ namespace sqlitex {
     return "Unknown";
 }
 
+[[nodiscard]] constexpr std::string_view to_string_view(
+    DbReadOnlyState state) noexcept {
+    switch (state) {
+    case DbReadOnlyState::NoSuchSchema:
+        return "NoSuchSchema";
+    case DbReadOnlyState::ReadWrite:
+        return "ReadWrite";
+    case DbReadOnlyState::ReadOnly:
+        return "ReadOnly";
+    }
+    return "Unknown";
+}
+
+[[nodiscard]] constexpr std::string_view to_string_view(DbConfig op) noexcept {
+    switch (op) {
+    case DbConfig::EnableFKey:
+        return "EnableFKey";
+    case DbConfig::EnableTrigger:
+        return "EnableTrigger";
+    case DbConfig::EnableFts3Tokenizer:
+        return "EnableFts3Tokenizer";
+    case DbConfig::EnableLoadExtension:
+        return "EnableLoadExtension";
+    case DbConfig::NoCkptOnClose:
+        return "NoCkptOnClose";
+    case DbConfig::EnableQpsg:
+        return "EnableQpsg";
+    case DbConfig::TriggerEqp:
+        return "TriggerEqp";
+    case DbConfig::ResetDatabase:
+        return "ResetDatabase";
+    case DbConfig::Defensive:
+        return "Defensive";
+    case DbConfig::WritableSchema:
+        return "WritableSchema";
+    case DbConfig::LegacyAlterTable:
+        return "LegacyAlterTable";
+    case DbConfig::DqsDdl:
+        return "DqsDdl";
+    case DbConfig::DqsDml:
+        return "DqsDml";
+    case DbConfig::EnableView:
+        return "EnableView";
+    case DbConfig::LegacyFileFormat:
+        return "LegacyFileFormat";
+    case DbConfig::TrustedSchema:
+        return "TrustedSchema";
+    case DbConfig::StmtScanStatus:
+        return "StmtScanStatus";
+    case DbConfig::ReverseScanOrder:
+        return "ReverseScanOrder";
+    case DbConfig::EnableAttachCreate:
+        return "EnableAttachCreate";
+    case DbConfig::EnableAttachWrite:
+        return "EnableAttachWrite";
+    case DbConfig::EnableComments:
+        return "EnableComments";
+    case DbConfig::VdbeTrace:
+        return "VdbeTrace";
+    }
+    return "Unknown";
+}
+
+[[nodiscard]] constexpr std::string_view to_string_view(
+    LimitCategory cat) noexcept {
+    switch (cat) {
+    case LimitCategory::Length:
+        return "Length";
+    case LimitCategory::SqlLength:
+        return "SqlLength";
+    case LimitCategory::Column:
+        return "Column";
+    case LimitCategory::ExprDepth:
+        return "ExprDepth";
+    case LimitCategory::CompoundSelect:
+        return "CompoundSelect";
+    case LimitCategory::VdbeOp:
+        return "VdbeOp";
+    case LimitCategory::FunctionArg:
+        return "FunctionArg";
+    case LimitCategory::Attached:
+        return "Attached";
+    case LimitCategory::LikePatternLength:
+        return "LikePatternLength";
+    case LimitCategory::VariableNumber:
+        return "VariableNumber";
+    case LimitCategory::TriggerDepth:
+        return "TriggerDepth";
+    case LimitCategory::WorkerThreads:
+        return "WorkerThreads";
+    case LimitCategory::Schema:
+        return "Schema";
+    case LimitCategory::TriggerSteps:
+        return "TriggerSteps";
+    case LimitCategory::ParserDepth:
+        return "ParserDepth";
+    case LimitCategory::Ctes:
+        return "Ctes";
+    }
+    return "Unknown";
+}
+
 } // namespace sqlitex
 
 template <>
@@ -417,6 +520,42 @@ struct std::formatter<sqlitex::BackupStepResult>
                 std::format_context& ctx) const {
         return std::formatter<std::string_view>::format(
             sqlitex::to_string_view(result), ctx);
+    }
+};
+
+template <>
+struct std::formatter<sqlitex::DbReadOnlyState>
+    : std::formatter<std::string_view> {
+    auto format(sqlitex::DbReadOnlyState state,
+                std::format_context& ctx) const {
+        return std::formatter<std::string_view>::format(
+            sqlitex::to_string_view(state), ctx);
+    }
+};
+
+template <>
+struct std::formatter<sqlitex::DbConfig> : std::formatter<std::string_view> {
+    auto format(sqlitex::DbConfig op, std::format_context& ctx) const {
+        return std::formatter<std::string_view>::format(
+            sqlitex::to_string_view(op), ctx);
+    }
+};
+
+template <>
+struct std::formatter<sqlitex::LimitCategory>
+    : std::formatter<std::string_view> {
+    auto format(sqlitex::LimitCategory cat, std::format_context& ctx) const {
+        return std::formatter<std::string_view>::format(
+            sqlitex::to_string_view(cat), ctx);
+    }
+};
+
+template <>
+struct std::formatter<sqlitex::BcvfsStorage>
+    : std::formatter<std::string_view> {
+    auto format(sqlitex::BcvfsStorage storage, std::format_context& ctx) const {
+        return std::formatter<std::string_view>::format(
+            sqlitex::to_string_view(storage), ctx);
     }
 };
 

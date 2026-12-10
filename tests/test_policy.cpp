@@ -739,6 +739,25 @@ TEST_F(PolicyTest, HardeningEffects) {
         EXPECT_ANY_THROW(db_.execute("ATTACH ':memory:' AS aux"));
         EXPECT_THROW(policy.max_attached(-1), MisuseError);
     }
+    {
+        int const orig_ctes = db_.limit(LimitCategory::Ctes);
+        int const orig_sql = db_.limit(LimitCategory::SqlLength);
+        {
+            ScopedPolicy policy(db_);
+            policy.max_ctes(1).limit(LimitCategory::SqlLength, 4096);
+            EXPECT_EQ(db_.limit(LimitCategory::Ctes), 1);
+            EXPECT_EQ(db_.limit(LimitCategory::SqlLength), 4096);
+            EXPECT_THROW(
+                (void)db_.query(
+                    "WITH a AS (SELECT 1), b AS (SELECT 2) SELECT * FROM a, b"),
+                Error);
+            EXPECT_THROW(policy.max_ctes(-1), MisuseError);
+            EXPECT_THROW(policy.limit(static_cast<LimitCategory>(9999), 1),
+                         MisuseError);
+        }
+        EXPECT_EQ(db_.limit(LimitCategory::Ctes), orig_ctes);
+        EXPECT_EQ(db_.limit(LimitCategory::SqlLength), orig_sql);
+    }
     db_.execute(
         "CREATE TABLE hits(n);"
         "CREATE TRIGGER main_tr AFTER INSERT ON audit_log BEGIN "

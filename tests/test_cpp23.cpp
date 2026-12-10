@@ -445,6 +445,11 @@ TEST(Cpp23FormatTest, FormatEnumsAndValue) {
     EXPECT_EQ(std::format("{}", TxnState::Write), "Write");
     EXPECT_EQ(std::format("{}", ThreadingMode::Serialized), "Serialized");
     EXPECT_EQ(std::format("{}", BackupStepResult::Done), "Done");
+    EXPECT_EQ(std::format("{}", DbReadOnlyState::ReadOnly), "ReadOnly");
+    EXPECT_EQ(std::format("{}", DbConfig::Defensive), "Defensive");
+    EXPECT_EQ(std::format("{}", LimitCategory::Ctes), "Ctes");
+    EXPECT_EQ(std::format("{}", BcvfsStorage::Azure), "azure");
+    EXPECT_EQ(std::format("{}", BcvfsStorage::Google), "google");
 
     EXPECT_EQ(std::format("{}", Value(nullptr)), "NULL");
     EXPECT_EQ(std::format("{}", Value(int64_t{42})), "42");

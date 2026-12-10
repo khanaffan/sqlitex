@@ -79,6 +79,19 @@ enum class BcvfsStorage {
     Google,
 };
 
+/// Convert a built-in `BcvfsStorage` backend to its CloudSQLite module name
+/// (`"azure"` or `"google"`).
+[[nodiscard]] constexpr std::string_view to_string_view(
+    BcvfsStorage storage) noexcept {
+    switch (storage) {
+    case BcvfsStorage::Azure:
+        return "azure";
+    case BcvfsStorage::Google:
+        return "google";
+    }
+    return "unknown";
+}
+
 // ============================================================================
 // Callback types
 // ============================================================================
@@ -179,6 +192,14 @@ class SQLITEX_EXPORT Bcvfs {
     void attach(std::string_view storage, std::string_view account,
                 std::string_view container, std::string_view alias,
                 BcvfsAttachFlags flags = BcvfsAttachFlag::None);
+
+    /// Attach a cloud storage container using a built-in `BcvfsStorage`
+    /// backend.
+    void attach(BcvfsStorage storage, std::string_view account,
+                std::string_view container, std::string_view alias,
+                BcvfsAttachFlags flags = BcvfsAttachFlag::None) {
+        attach(to_string_view(storage), account, container, alias, flags);
+    }
 
     /// Detach a container.
     void detach(std::string_view alias);

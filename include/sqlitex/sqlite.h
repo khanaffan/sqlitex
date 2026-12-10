@@ -18,8 +18,6 @@
 
 namespace sqlitex {
 
-class Database;
-
 /// SQLite threading modes (matches SQLITE_THREADSAFE compile-time values and
 /// sqlite3_config() threading verbs).
 enum class ThreadingMode : int {
@@ -32,10 +30,10 @@ enum class ThreadingMode : int {
 // Library Version, Compile Options & Error Strings
 // ============================================================================
 
-/// Return the SQLite version string (e.g. "3.54.1").
+/// Return the SQLite version string (e.g. "3.55.0").
 [[nodiscard]] SQLITEX_EXPORT std::string_view libversion() noexcept;
 
-/// Return the SQLite version number (e.g. 3054001 for 3.54.1).
+/// Return the SQLite version number (e.g. 3055000 for 3.55.0).
 [[nodiscard]] SQLITEX_EXPORT int libversion_number() noexcept;
 
 /// Return the SQLite source check-in identifier string.
@@ -46,7 +44,7 @@ enum class ThreadingMode : int {
 
 /// Check whether SQLite was compiled with a given option (e.g. "ENABLE_FTS5").
 [[nodiscard]] SQLITEX_EXPORT bool compileoption_used(
-    std::string_view option_name) noexcept;
+    std::string_view option_name);
 
 /// Return the Nth compile option string, or std::nullopt if out of range.
 [[nodiscard]] SQLITEX_EXPORT std::optional<std::string_view> compileoption_get(
@@ -91,7 +89,8 @@ SQLITEX_EXPORT void config_stmtjrnl_spill(int threshold_bytes);
 SQLITEX_EXPORT void config_small_malloc(bool enabled);
 SQLITEX_EXPORT void config_sorterref_size(int threshold_bytes);
 SQLITEX_EXPORT void config_memdb_maxsize(int64_t max_bytes);
-SQLITEX_EXPORT int config_rowid_in_view(int value = -1);
+[[nodiscard]] SQLITEX_EXPORT bool config_rowid_in_view();
+SQLITEX_EXPORT bool config_rowid_in_view(bool enable);
 SQLITEX_EXPORT int config_pcache_hdrsz();
 
 /// Register or clear the global SQLite error log callback (SQLITE_CONFIG_LOG).
@@ -135,13 +134,19 @@ SQLITEX_EXPORT int64_t memory_used() noexcept;
 /// Maximum number of bytes outstanding since last reset.
 SQLITEX_EXPORT int64_t memory_highwater(bool reset = false) noexcept;
 
-/// Query or set the soft heap limit in bytes. Pass negative to query without
-/// modifying; returns the previous limit.
-SQLITEX_EXPORT int64_t soft_heap_limit(int64_t limit = -1) noexcept;
+/// Query the current soft heap limit in bytes (0 means disabled).
+[[nodiscard]] SQLITEX_EXPORT int64_t soft_heap_limit() noexcept;
 
-/// Query or set the hard heap limit in bytes. Pass negative to query without
-/// modifying; returns the previous limit.
-SQLITEX_EXPORT int64_t hard_heap_limit(int64_t limit = -1) noexcept;
+/// Set the soft heap limit in bytes (0 disables the limit). Returns the
+/// previous limit. Throws `RangeError` if `limit < 0`.
+SQLITEX_EXPORT int64_t set_soft_heap_limit(int64_t limit);
+
+/// Query the current hard heap limit in bytes (0 means disabled).
+[[nodiscard]] SQLITEX_EXPORT int64_t hard_heap_limit() noexcept;
+
+/// Set the hard heap limit in bytes (0 disables the limit). Returns the
+/// previous limit. Throws `RangeError` if `limit < 0`.
+SQLITEX_EXPORT int64_t set_hard_heap_limit(int64_t limit);
 
 /// Attempt to free at least `bytes` of heap memory across all connections.
 /// Returns the number of bytes actually freed.
@@ -241,25 +246,27 @@ incomplete_status(std::string_view sql);
 // String Matching, PRNG, Sleep & Platform Helpers
 // ============================================================================
 
-/// Case-insensitive ASCII string comparison (`sqlite3_stricmp`).
+/// Case-insensitive ASCII string comparison (matches `sqlite3_stricmp` byte
+/// folding without heap allocation).
 [[nodiscard]] SQLITEX_EXPORT int stricmp(std::string_view a,
                                          std::string_view b) noexcept;
 
-/// Bounded case-insensitive ASCII string comparison (`sqlite3_strnicmp`).
+/// Bounded case-insensitive ASCII string comparison (matches
+/// `sqlite3_strnicmp` byte folding without heap allocation).
 [[nodiscard]] SQLITEX_EXPORT int strnicmp(std::string_view a,
                                           std::string_view b,
-                                          int max_bytes) noexcept;
+                                          std::size_t max_bytes) noexcept;
 
 /// Return true if `str` matches SQLite GLOB pattern `glob` (`sqlite3_strglob ==
 /// 0`).
 [[nodiscard]] SQLITEX_EXPORT bool strglob(std::string_view glob,
-                                          std::string_view str) noexcept;
+                                          std::string_view str);
 
 /// Return true if `str` matches SQLite LIKE pattern `pattern` with optional
 /// escape character (`sqlite3_strlike == 0`).
 [[nodiscard]] SQLITEX_EXPORT bool strlike(std::string_view pattern,
                                           std::string_view str,
-                                          char escape = 0) noexcept;
+                                          char escape = 0);
 
 /// Fill `out` with pseudo-random bytes from SQLite's built-in PRNG
 /// (`sqlite3_randomness`).
@@ -270,9 +277,11 @@ SQLITEX_EXPORT void randomness(std::span<std::byte> out) noexcept;
     std::size_t count);
 
 /// Sleep for at least `duration` using the default VFS (`sqlite3_sleep`).
-/// Returns the actual number of milliseconds requested/slept as reported by
+/// Clamps negative durations to 0 and durations above SQLite's 2,147,483 ms
+/// internal cap to prevent 32-bit overflow. Returns the duration reported by
 /// SQLite.
-SQLITEX_EXPORT int sleep(std::chrono::milliseconds duration) noexcept;
+SQLITEX_EXPORT std::chrono::milliseconds sleep(
+    std::chrono::milliseconds duration) noexcept;
 
 /// Directory slot for `win32_set_directory()`
 /// (`SQLITE_WIN32_*_DIRECTORY_TYPE`).
@@ -286,81 +295,6 @@ enum class Win32DirectoryType : unsigned long {
 /// if SQLite reports an error.
 SQLITEX_EXPORT void win32_set_directory(Win32DirectoryType type,
                                         std::string_view path);
-
-// ============================================================================
-// Test Control (`sqlite3_test_control`)
-// ============================================================================
-
-/// `sqlite3_test_control` operation codes (`SQLITE_TESTCTRL_*`).
-enum class TestControlOp : int {
-    PrngSave = SQLITE_TESTCTRL_PRNG_SAVE,
-    PrngRestore = SQLITE_TESTCTRL_PRNG_RESTORE,
-    FkNoAction = SQLITE_TESTCTRL_FK_NO_ACTION,
-    BitvecTest = SQLITE_TESTCTRL_BITVEC_TEST,
-    FaultInstall = SQLITE_TESTCTRL_FAULT_INSTALL,
-    BenignMallocHooks = SQLITE_TESTCTRL_BENIGN_MALLOC_HOOKS,
-    PendingByte = SQLITE_TESTCTRL_PENDING_BYTE,
-    Assert = SQLITE_TESTCTRL_ASSERT,
-    Always = SQLITE_TESTCTRL_ALWAYS,
-    JsonSelfcheck = SQLITE_TESTCTRL_JSON_SELFCHECK,
-    Optimizations = SQLITE_TESTCTRL_OPTIMIZATIONS,
-    GetOpt = SQLITE_TESTCTRL_GETOPT,
-    InternalFunctions = SQLITE_TESTCTRL_INTERNAL_FUNCTIONS,
-    LocaltimeFault = SQLITE_TESTCTRL_LOCALTIME_FAULT,
-    OnceResetThreshold = SQLITE_TESTCTRL_ONCE_RESET_THRESHOLD,
-    NeverCorrupt = SQLITE_TESTCTRL_NEVER_CORRUPT,
-    VdbeCoverage = SQLITE_TESTCTRL_VDBE_COVERAGE,
-    Byteorder = SQLITE_TESTCTRL_BYTEORDER,
-    IsInit = SQLITE_TESTCTRL_ISINIT,
-    SorterMmap = SQLITE_TESTCTRL_SORTER_MMAP,
-    Imposter = SQLITE_TESTCTRL_IMPOSTER,
-    ParserCoverage = SQLITE_TESTCTRL_PARSER_COVERAGE,
-    ResultIntReal = SQLITE_TESTCTRL_RESULT_INTREAL,
-    PrngSeed = SQLITE_TESTCTRL_PRNG_SEED,
-    ExtraSchemaChecks = SQLITE_TESTCTRL_EXTRA_SCHEMA_CHECKS,
-    SeekCount = SQLITE_TESTCTRL_SEEK_COUNT,
-    TraceFlags = SQLITE_TESTCTRL_TRACEFLAGS,
-    Tune = SQLITE_TESTCTRL_TUNE,
-    LogEst = SQLITE_TESTCTRL_LOGEST,
-    Atof = SQLITE_TESTCTRL_ATOF,
-};
-
-/// Query SQLite's compiled byte-order signature (`SQLITE_TESTCTRL_BYTEORDER`).
-[[nodiscard]] SQLITEX_EXPORT int test_control_byteorder() noexcept;
-
-/// Return true if SQLite is currently initialized (`SQLITE_TESTCTRL_ISINIT ==
-/// SQLITE_OK`).
-[[nodiscard]] SQLITEX_EXPORT bool test_control_isinit() noexcept;
-
-/// Enable/disable SQLite's never-corrupt flag
-/// (`SQLITE_TESTCTRL_NEVER_CORRUPT`).
-SQLITEX_EXPORT void test_control_never_corrupt(bool enable);
-
-/// Query or modify SQLite's pending-byte lock offset
-/// (`SQLITE_TESTCTRL_PENDING_BYTE`). Pass `0` to query without modifying;
-/// returns the previous pending byte offset.
-SQLITEX_EXPORT unsigned int test_control_pending_byte(
-    unsigned int new_offset = 0) noexcept;
-
-/// Disable specific query optimizer flags on `db`
-/// (`SQLITE_TESTCTRL_OPTIMIZATIONS`). Pass `0` to re-enable all optimizations.
-SQLITEX_EXPORT void test_control_optimizations(Database& db, uint32_t mask);
-
-/// Query the current optimization-disable mask on `db`
-/// (`SQLITE_TESTCTRL_GETOPT`).
-[[nodiscard]] SQLITEX_EXPORT uint32_t
-test_control_get_optimizations(Database& db);
-
-/// Save/restore/seed SQLite's internal PRNG (`SQLITE_TESTCTRL_PRNG_*`).
-SQLITEX_EXPORT void test_control_prng_save() noexcept;
-SQLITEX_EXPORT void test_control_prng_restore() noexcept;
-SQLITEX_EXPORT void test_control_prng_seed(int seed,
-                                           Database* db = nullptr) noexcept;
-
-/// Configure imposter-table mode on `db` (`SQLITE_TESTCTRL_IMPOSTER`).
-/// `mode`: 0 = off, 1 = on (writable), 2 = on (read-only).
-SQLITEX_EXPORT void test_control_imposter(Database& db, std::string_view schema,
-                                          int mode, int root_page);
 
 /// Total number of SQL keywords understood by SQLite.
 SQLITEX_EXPORT int keyword_count() noexcept;

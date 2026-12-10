@@ -189,10 +189,15 @@ TEST(BcvfsConfigTest, AllValuesDefined) {
 // ============================================================================
 
 TEST(BcvfsStorageTest, AllValuesDefined) {
-    auto azure = static_cast<int>(BcvfsStorage::Azure);
-    auto google = static_cast<int>(BcvfsStorage::Google);
-    EXPECT_GE(azure, 0);
-    EXPECT_GE(google, 0);
+    EXPECT_EQ(to_string_view(BcvfsStorage::Azure), "azure");
+    EXPECT_EQ(to_string_view(BcvfsStorage::Google), "google");
+
+    // Verify typed Bcvfs::attach(BcvfsStorage, ...) overload exists.
+    static_assert(requires(Bcvfs& vfs) {
+        vfs.attach(BcvfsStorage::Azure, "acct", "cont", "alias");
+        vfs.attach(BcvfsStorage::Google, "acct", "cont", "alias",
+                   BcvfsAttachFlag::Secure);
+    });
 }
 
 // ============================================================================

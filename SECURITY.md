@@ -24,6 +24,6 @@ disclosure once a fix is verified.
 
 ## Upstream Dependencies
 
-`sqlitex` bundles SQLite 3.54.1 (`third_party/sqlite3/`) and CloudSQLite
+`sqlitex` bundles SQLite 3.55.0 (`third_party/sqlite3/`) and CloudSQLite
 (`third_party/bcvfs/`). Vulnerabilities in upstream SQLite should also be
 reported to the SQLite team according to <https://sqlite.org/cves.html>.

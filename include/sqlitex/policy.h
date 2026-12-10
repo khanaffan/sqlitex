@@ -13,6 +13,7 @@
 namespace sqlitex {
 
 class Database;
+enum class LimitCategory : int;
 
 namespace detail {
 struct PolicyAccess;
@@ -270,7 +271,11 @@ class [[nodiscard]] SQLITEX_EXPORT ScopedPolicy {
     ScopedPolicy& views_enabled(bool on);
     ScopedPolicy& attach_create(bool on);
     ScopedPolicy& attach_write(bool on);
+    /// Apply any per-connection `sqlite3_limit()` for the lifetime of this
+    /// guard and restore the original value on destruction.
+    ScopedPolicy& limit(LimitCategory category, int value);
     ScopedPolicy& max_attached(int n);
+    ScopedPolicy& max_ctes(int n);
 
     private:
     friend struct detail::PolicyAccess;

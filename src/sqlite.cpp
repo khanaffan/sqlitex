@@ -1,9 +1,10 @@
-#include "sqlitex/database.h"
 #include "sqlitex/sqlite.h"
 #include "sqlitex/detail/blob.h"
 
 #include <sqlite3.h>
 
+#include <algorithm>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -49,7 +50,7 @@ ThreadingMode threadsafe() noexcept {
     }
 }
 
-bool compileoption_used(std::string_view option_name) noexcept {
+bool compileoption_used(std::string_view option_name) {
     std::string opt(option_name);
     return sqlite3_compileoption_used(opt.c_str()) != 0;
 }
@@ -97,8 +98,10 @@ void enable_shared_cache(bool enabled) {
 }
 
 void log(int errcode, std::string_view message) noexcept {
-    std::string msg(message);
-    sqlite3_log(errcode, "%s", msg.c_str());
+    constexpr auto kMaxInt =
+        static_cast<std::size_t>(std::numeric_limits<int>::max());
+    int const len = static_cast<int>(std::min(message.size(), kMaxInt));
+    sqlite3_log(errcode, "%.*s", len, message.empty() ? "" : message.data());
 }
 
 void config_threading_mode(ThreadingMode mode) {
@@ -174,11 +177,18 @@ void config_memdb_maxsize(int64_t max_bytes) {
                    "sqlite3_config(MEMDB_MAXSIZE) failed");
 }
 
-int config_rowid_in_view(int value) {
-    int inout = value;
+bool config_rowid_in_view() {
+    int inout = -1;
     throw_on_error(sqlite3_config(SQLITE_CONFIG_ROWID_IN_VIEW, &inout),
                    "sqlite3_config(ROWID_IN_VIEW) failed");
-    return inout;
+    return inout != 0;
+}
+
+bool config_rowid_in_view(bool enable) {
+    int inout = enable ? 1 : 0;
+    throw_on_error(sqlite3_config(SQLITE_CONFIG_ROWID_IN_VIEW, &inout),
+                   "sqlite3_config(ROWID_IN_VIEW) failed");
+    return inout != 0;
 }
 
 int config_pcache_hdrsz() {
@@ -282,11 +292,27 @@ int64_t memory_highwater(bool reset) noexcept {
     return sqlite3_memory_highwater(reset ? 1 : 0);
 }
 
-int64_t soft_heap_limit(int64_t limit) noexcept {
+int64_t soft_heap_limit() noexcept {
+    return sqlite3_soft_heap_limit64(-1);
+}
+
+int64_t set_soft_heap_limit(int64_t limit) {
+    if (limit < 0) {
+        throw RangeError(ErrorCode::Range,
+                         "set_soft_heap_limit(): limit must be non-negative");
+    }
     return sqlite3_soft_heap_limit64(static_cast<sqlite3_int64>(limit));
 }
 
-int64_t hard_heap_limit(int64_t limit) noexcept {
+int64_t hard_heap_limit() noexcept {
+    return sqlite3_hard_heap_limit64(-1);
+}
+
+int64_t set_hard_heap_limit(int64_t limit) {
+    if (limit < 0) {
+        throw RangeError(ErrorCode::Range,
+                         "set_hard_heap_limit(): limit must be non-negative");
+    }
     return sqlite3_hard_heap_limit64(static_cast<sqlite3_int64>(limit));
 }
 
@@ -329,26 +355,47 @@ IncompleteStatus incomplete_status(std::string_view sql) {
 // String Matching, PRNG, Sleep & Platform Helpers
 // ============================================================================
 
+namespace {
+
+constexpr unsigned char ascii_tolower(unsigned char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + ('a' - 'A'))
+                                  : c;
+}
+
+} // anonymous namespace
+
 int stricmp(std::string_view a, std::string_view b) noexcept {
-    std::string sa(a);
-    std::string sb(b);
-    return sqlite3_stricmp(sa.c_str(), sb.c_str());
+    std::size_t const n = std::min(a.size(), b.size());
+    for (std::size_t i = 0; i < n; ++i) {
+        int const ca = ascii_tolower(static_cast<unsigned char>(a[i]));
+        int const cb = ascii_tolower(static_cast<unsigned char>(b[i]));
+        if (ca != cb) {
+            return ca - cb;
+        }
+    }
+    if (a.size() == b.size()) {
+        return 0;
+    }
+    if (a.size() < b.size()) {
+        int const cb = ascii_tolower(static_cast<unsigned char>(b[n]));
+        return cb != 0 ? -cb : -1;
+    }
+    int const ca = ascii_tolower(static_cast<unsigned char>(a[n]));
+    return ca != 0 ? ca : 1;
 }
 
-int strnicmp(std::string_view a, std::string_view b, int max_bytes) noexcept {
-    std::string sa(a);
-    std::string sb(b);
-    return sqlite3_strnicmp(sa.c_str(), sb.c_str(), max_bytes);
+int strnicmp(std::string_view a, std::string_view b,
+             std::size_t max_bytes) noexcept {
+    return stricmp(a.substr(0, max_bytes), b.substr(0, max_bytes));
 }
 
-bool strglob(std::string_view glob, std::string_view str) noexcept {
+bool strglob(std::string_view glob, std::string_view str) {
     std::string sg(glob);
     std::string ss(str);
     return sqlite3_strglob(sg.c_str(), ss.c_str()) == 0;
 }
 
-bool strlike(std::string_view pattern, std::string_view str,
-             char escape) noexcept {
+bool strlike(std::string_view pattern, std::string_view str, char escape) {
     std::string sp(pattern);
     std::string ss(str);
     return sqlite3_strlike(sp.c_str(), ss.c_str(),
@@ -357,8 +404,12 @@ bool strlike(std::string_view pattern, std::string_view str,
 }
 
 void randomness(std::span<std::byte> out) noexcept {
-    if (!out.empty()) {
-        sqlite3_randomness(static_cast<int>(out.size()), out.data());
+    constexpr auto kMaxChunk =
+        static_cast<std::size_t>(std::numeric_limits<int>::max());
+    while (!out.empty()) {
+        std::size_t const chunk = std::min(out.size(), kMaxChunk);
+        sqlite3_randomness(static_cast<int>(chunk), out.data());
+        out = out.subspan(chunk);
     }
 }
 
@@ -368,12 +419,12 @@ std::vector<std::byte> random_bytes(std::size_t count) {
     return out;
 }
 
-int sleep(std::chrono::milliseconds duration) noexcept {
-    auto ms = duration.count();
-    if (ms <= 0) {
-        return sqlite3_sleep(0);
-    }
-    return sqlite3_sleep(static_cast<int>(ms));
+std::chrono::milliseconds sleep(std::chrono::milliseconds duration) noexcept {
+    // sqlite3_sleep() multiplies ms by 1000 into a 32-bit microsecond count
+    // and caps internally at 2,147,483 ms (~35.8 minutes).
+    constexpr int64_t kMaxSqliteSleepMs = 2'147'483;
+    auto const ms = std::clamp<int64_t>(duration.count(), 0, kMaxSqliteSleepMs);
+    return std::chrono::milliseconds{sqlite3_sleep(static_cast<int>(ms))};
 }
 
 void win32_set_directory(Win32DirectoryType type, std::string_view path) {
@@ -388,63 +439,6 @@ void win32_set_directory(Win32DirectoryType type, std::string_view path) {
     throw Error(ErrorCode::Error,
                 "sqlite3_win32_set_directory8 is only supported on Windows");
 #endif
-}
-
-// ============================================================================
-// Test Control (`sqlite3_test_control`)
-// ============================================================================
-
-int test_control_byteorder() noexcept {
-    return sqlite3_test_control(SQLITE_TESTCTRL_BYTEORDER);
-}
-
-bool test_control_isinit() noexcept {
-    return sqlite3_test_control(SQLITE_TESTCTRL_ISINIT) == SQLITE_OK;
-}
-
-void test_control_never_corrupt(bool enable) {
-    int rc =
-        sqlite3_test_control(SQLITE_TESTCTRL_NEVER_CORRUPT, enable ? 1 : 0);
-    throw_on_error(rc, "sqlite3_test_control(NEVER_CORRUPT) failed");
-}
-
-unsigned int test_control_pending_byte(unsigned int new_offset) noexcept {
-    return static_cast<unsigned int>(
-        sqlite3_test_control(SQLITE_TESTCTRL_PENDING_BYTE, new_offset));
-}
-
-void test_control_optimizations(Database& db, uint32_t mask) {
-    int rc = sqlite3_test_control(SQLITE_TESTCTRL_OPTIMIZATIONS, db.handle(),
-                                  static_cast<unsigned int>(mask));
-    throw_on_error(rc, "sqlite3_test_control(OPTIMIZATIONS) failed");
-}
-
-uint32_t test_control_get_optimizations(Database& db) {
-    int mask = 0;
-    int rc = sqlite3_test_control(SQLITE_TESTCTRL_GETOPT, db.handle(), &mask);
-    throw_on_error(rc, "sqlite3_test_control(GETOPT) failed");
-    return static_cast<uint32_t>(mask);
-}
-
-void test_control_prng_save() noexcept {
-    sqlite3_test_control(SQLITE_TESTCTRL_PRNG_SAVE);
-}
-
-void test_control_prng_restore() noexcept {
-    sqlite3_test_control(SQLITE_TESTCTRL_PRNG_RESTORE);
-}
-
-void test_control_prng_seed(int seed, Database* db) noexcept {
-    sqlite3_test_control(SQLITE_TESTCTRL_PRNG_SEED, seed,
-                         db ? db->handle() : nullptr);
-}
-
-void test_control_imposter(Database& db, std::string_view schema, int mode,
-                           int root_page) {
-    std::string s(schema);
-    int rc = sqlite3_test_control(SQLITE_TESTCTRL_IMPOSTER, db.handle(),
-                                  s.c_str(), mode, root_page);
-    throw_on_error(rc, "sqlite3_test_control(IMPOSTER) failed");
 }
 
 int keyword_count() noexcept {
